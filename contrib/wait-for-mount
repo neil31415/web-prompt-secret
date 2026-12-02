@@ -1,0 +1,21 @@
+#!/bin/sh
+# Block until MOUNTPOINT is a mount, for a oneshot "data ready" unit.
+set -eu
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: wait-for-mount MOUNTPOINT" >&2
+  exit 2
+fi
+
+if [ -x /bin/mountpoint ]; then
+  MP=/bin/mountpoint
+elif [ -x /usr/bin/mountpoint ]; then
+  MP=/usr/bin/mountpoint
+else
+  echo "mountpoint(1) not found" >&2
+  exit 1
+fi
+
+while ! "$MP" -q "$1"; do
+  sleep 2
+done

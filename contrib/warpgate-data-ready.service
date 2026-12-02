@@ -1,0 +1,17 @@
+# Example oneshot that stays "activating" until the volume is mounted.
+# Copy and rename it for the service that should wait. Do not mask that
+# service; order it after this one instead.
+
+[Unit]
+Description=Wait until the encrypted volume is mounted
+After=web-unlock.service
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+ExecStart=/usr/local/sbin/wait-for-mount /var/lib/CHANGE_ME
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.tox/
+*.egg-info/
+
+# Generated TLS material and recorded pins. These are created on the
+# host at first run (the private key lives on the unencrypted OS disk
+# by necessity). Never commit them.
+*.pem
+*.key
+*.crt
+*.cer
+*.csr
+*.p12
+*.pfx
+*.srl
+tls/
+cert.fingerprint
+*.fingerprint
+spki-pin*
+*.spki
+web-unlock-state/

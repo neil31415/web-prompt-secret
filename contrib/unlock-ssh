@@ -1,0 +1,23 @@
+#!/bin/sh
+# SSH fallback. The passphrase is read from the terminal without echo and
+# without a trailing newline, then passed on stdin. It is not a command
+# argument and it is not exported.
+set -eu
+
+if [ "$#" -ne 3 ]; then
+  echo "usage: unlock-ssh CONTAINER MAPPER MOUNTPOINT" >&2
+  exit 2
+fi
+
+if [ ! -x /usr/local/sbin/luks-open-and-mount ]; then
+  echo "luks-open-and-mount is not installed" >&2
+  exit 1
+fi
+
+printf 'Passphrase: ' >&2
+IFS= read -rs p || exit 1
+printf '\n' >&2
+printf '%s' "$p" | /usr/local/sbin/luks-open-and-mount "$1" "$2" "$3"
+rc=$?
+unset p
+exit "$rc"

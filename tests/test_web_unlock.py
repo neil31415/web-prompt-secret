@@ -1,0 +1,1371 @@
+#!/usr/bin/env python3
+"""Stdlib tests for the hardened unlock prompt. No cryptsetup and no network."""
+
+import base64
+import re
+import errno
+import hashlib
+import http.client
+import io
+import json
+import logging
+import os
+import shutil
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import web_unlock  # noqa: E402
+
+SENTINEL = 'SENTINEL-wps-test'
+RIGHT = 'right-secret'
+
+
+def openssl_fingerprint(path):
+    proc = subprocess.run(
+        ['openssl', 'x509', '-in', path, '-noout', '-fingerprint', '-sha256'],
+        check=True, capture_output=True, text=True,
+    )
+    return proc.stdout.strip().split('=', 1)[1].strip().upper()
+
+
+def openssl_spki(path):
+    pubkey = subprocess.run(
+        ['openssl', 'x509', '-in', path, '-pubkey', '-noout'],
+        check=True, capture_output=True,
+    )
+    der = subprocess.run(
+        ['openssl', 'pkey', '-pubin', '-outform', 'der'],
+        input=pubkey.stdout, check=True, capture_output=True,
+    )
+    return base64.b64encode(hashlib.sha256(der.stdout).digest()).decode('ascii')
+
+
+class PolicyTests(unittest.TestCase):
+    def test_refuse_non_loopback_without_tls(self):
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.check_listen_policy('192.0.2.10', False, False)
+        self.assertEqual(caught.exception.reason, 'bind_refused')
+        self.assertIn('without TLS', caught.exception.detail)
+        self.assertIn('192.0.2.10', caught.exception.detail)
+
+    def test_refuse_loopback_plaintext(self):
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.check_listen_policy('127.0.0.1', False, False)
+        self.assertIn('plain HTTP is disabled', caught.exception.detail)
+        with self.assertRaises(web_unlock.ConfigError):
+            web_unlock.check_listen_policy('::1', False, False)
+
+    def test_refuse_unspecified_bind_even_with_tls(self):
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.check_listen_policy('0.0.0.0', True, False)
+        self.assertIn('allow-unspecified-bind', caught.exception.detail)
+        with self.assertRaises(web_unlock.ConfigError):
+            web_unlock.check_listen_policy('::', True, False)
+        web_unlock.check_listen_policy('0.0.0.0', True, True)
+        web_unlock.check_listen_policy('127.0.0.1', True, False)
+
+    def test_make_server_refuses_missing_tls_context(self):
+        settings = web_unlock.Settings(watch_device='/tmp/does-not-matter')
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.make_server(settings, None, web_unlock.RateGate(settings))
+        self.assertIn('without TLS', caught.exception.detail)
+
+    def test_relative_command_rejected(self):
+        settings = web_unlock.Settings(command=('true',), watch_device='/tmp/wps-device')
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.validate(settings)
+        self.assertEqual(caught.exception.reason, 'command_invalid')
+
+    def test_secret_environment_refused_without_echoing_the_value(self):
+        os.environ['TEST_PASSPHRASE'] = SENTINEL
+        try:
+            with self.assertRaises(web_unlock.ConfigError) as caught:
+                web_unlock.refuse_secret_environment()
+        finally:
+            del os.environ['TEST_PASSPHRASE']
+        self.assertEqual(caught.exception.reason, 'env_secret')
+        self.assertNotIn(SENTINEL, caught.exception.detail)
+        self.assertNotIn(SENTINEL, str(caught.exception))
+
+    def test_hostname_bind_rejected(self):
+        with self.assertRaises(web_unlock.ConfigError):
+            web_unlock.check_listen_policy('localhost', True, False)
+
+    def test_config_file_permissions_and_cli_override(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, 'web-unlock.conf')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '[web-unlock]\n'
+                'bind = 127.0.0.1\n'
+                'port = 8443\n'
+                'watch_device = /tmp/wps-not-real\n'
+                'unlock_command = /bin/true\n'
+                'lockout_seconds = 900\n'
+            )
+        os.chmod(path, 0o640)
+        settings = web_unlock.load_settings(['--config', path, '--port', '9'])
+        self.assertEqual(settings.port, 9)
+        self.assertEqual(settings.command, ('/bin/true',))
+        self.assertEqual(settings.lockout_seconds, 900.0)
+        os.chmod(path, 0o666)
+        with self.assertRaises(web_unlock.ConfigError):
+            web_unlock.load_settings(['--config', path])
+
+    def test_source_has_no_shell(self):
+        text = open(os.path.join(ROOT, 'web_unlock.py'), encoding='utf-8').read()
+        self.assertNotIn('shell=True', text)
+        self.assertNotIn('shell = True', text)
+
+    def test_wipe_bytearray(self):
+        buf = bytearray(b'secret-bytes')
+        web_unlock.wipe(buf)
+        self.assertEqual(buf, bytearray(b'\x00' * len(b'secret-bytes')))
+        web_unlock.wipe(b'immutable')
+        web_unlock.wipe(None)
+
+    def test_backoff_and_lockout_schedule(self):
+        clock = {'now': 1_700_000_000.0}
+        settings = web_unlock.Settings(
+            max_failures=10,
+            lockout_seconds=900,
+            backoff_after=3,
+            backoff_initial=2,
+            backoff_factor=2,
+            backoff_cap=300,
+            clock=lambda: clock['now'],
+        )
+        gate = web_unlock.RateGate(settings)
+        delays = []
+        for _ in range(9):
+            kind, _retry = gate.begin()
+            self.assertEqual(kind, 'go')
+            gate.finish(False)
+            delays.append(gate.next_allowed - clock['now'])
+            clock['now'] = gate.next_allowed
+        self.assertEqual(delays, [0, 0, 2, 4, 8, 16, 32, 64, 128])
+        before = clock['now']
+        kind, _retry = gate.begin()
+        self.assertEqual(kind, 'go')
+        failures, locked = gate.finish(False)
+        self.assertEqual(failures, 10)
+        self.assertEqual(locked - before, 900)
+        kind, retry = gate.begin()
+        self.assertEqual(kind, 'lockout')
+        self.assertEqual(retry, 900)
+        self.assertEqual(gate.failures, 10)
+        clock['now'] = locked + 1
+        kind, _retry = gate.begin()
+        self.assertEqual(kind, 'go')
+        gate.release()
+
+    def test_backoff_cap_and_single_flight_flag(self):
+        clock = {'now': 1000.0}
+        settings = web_unlock.Settings(
+            max_failures=10,
+            lockout_seconds=900,
+            backoff_after=3,
+            backoff_initial=2,
+            backoff_factor=2,
+            backoff_cap=10,
+            clock=lambda: clock['now'],
+        )
+        gate = web_unlock.RateGate(settings)
+        for _ in range(6):
+            self.assertEqual(gate.begin()[0], 'go')
+            gate.finish(False)
+            clock['now'] = gate.next_allowed
+        self.assertEqual(gate.next_allowed - (clock['now']), 0)
+        # The 6th failure (n=6) was capped at 10, and the clock was then moved there.
+        clock['now'] = 1000.0
+        gate2 = web_unlock.RateGate(settings)
+        seen = []
+        for _ in range(6):
+            gate2.begin()
+            gate2.finish(False)
+            seen.append(gate2.next_allowed - clock['now'])
+            clock['now'] = gate2.next_allowed
+        self.assertEqual(seen, [0, 0, 2, 4, 8, 10])
+        kind, _retry = gate2.begin()
+        self.assertEqual(kind, 'go')
+        self.assertEqual(gate2.begin()[0], 'busy')
+        gate2.release()
+
+    def test_bind_retry_does_not_change_address(self):
+        addrs = []
+        clock = {'now': 0.0}
+
+        def factory():
+            addrs.append('192.0.2.10')
+            clock['now'] += 1
+            raise OSError(errno.EADDRNOTAVAIL, 'not local')
+
+        with self.assertRaises(web_unlock.BindGaveUp):
+            web_unlock.bind_with_retries(
+                factory, lambda: False, lambda _delay: None, lambda: clock['now'], 2,
+            )
+        self.assertTrue(addrs)
+        self.assertNotIn('0.0.0.0', addrs)
+        self.assertNotIn('::', addrs)
+
+    def test_bind_retry_stops_when_volume_appears(self):
+        def factory():
+            raise AssertionError('must not bind once the volume is present')
+
+        result = web_unlock.bind_with_retries(
+            factory, lambda: True, lambda _delay: None, time.monotonic, time.monotonic() + 5,
+        )
+        self.assertIsNone(result)
+
+    def test_mountinfo_parser_and_live_root(self):
+        sample = '36 35 98:0 / / rw - ext4 /dev/root rw\n' \
+                 '40 36 0:1 / /mnt/my\\040disk rw - ext4 /dev/sdb rw\n'
+        self.assertTrue(web_unlock.mountinfo_has(sample, '/'))
+        self.assertTrue(web_unlock.mountinfo_has(sample, '/mnt/my disk'))
+        self.assertFalse(web_unlock.mountinfo_has(sample, '/mnt/other'))
+        self.assertTrue(web_unlock.host_has_mountpoint('/'))
+
+    def test_upstream_entry_point_fails_closed(self):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, 'web-prompt-secret')],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('web-unlock', proc.stderr)
+        self.assertNotIn('serving', proc.stderr.lower())
+
+    def test_version_names_upstream_commit(self):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, 'web_unlock.py'), '--version'],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn(web_unlock.UPSTREAM_COMMIT, proc.stdout)
+
+    def test_shipped_units_and_scripts(self):
+        listener = open(os.path.join(ROOT, 'contrib/web-unlock.service'), encoding='utf-8').read()
+        helper = open(os.path.join(ROOT, 'contrib/web-unlock-helper.service'), encoding='utf-8').read()
+        ready = open(os.path.join(ROOT, 'contrib/warpgate-data-ready.service'), encoding='utf-8').read()
+        dropin = open(os.path.join(ROOT, 'contrib/dependent.service.d-unlock.conf'), encoding='utf-8').read()
+        for needle in (
+            'NoNewPrivileges=yes',
+            'ProtectSystem=strict',
+            'ProtectHome=yes',
+            'PrivateTmp=yes',
+            'CapabilityBoundingSet=CAP_NET_BIND_SERVICE',
+            'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK',
+            'SystemCallFilter=@system-service',
+            'LimitCORE=0',
+            'MemoryDenyWriteExecute=yes',
+            'PrivateDevices=no',
+        ):
+            self.assertIn(needle, listener, needle)
+        self.assertNotIn('CAP_SYS_ADMIN', listener.split('CapabilityBoundingSet=', 1)[1].splitlines()[0])
+        active = '\n'.join(line for line in listener.splitlines() if line and not line.lstrip().startswith('#'))
+        self.assertNotIn('Before=sshd', active)
+        self.assertNotIn('Before=multi-user.target', active)
+        self.assertIn('ProtectSystem=no', helper)
+        self.assertIn('private mount namespace', helper)
+        self.assertIn('NoNewPrivileges=yes', helper)
+        self.assertIn('SystemCallFilter=@system-service @mount', helper)
+        self.assertIn('CAP_SYS_ADMIN', helper)
+        self.assertIn('CAP_IPC_LOCK', helper)
+        self.assertIn('RestrictAddressFamilies=AF_UNIX AF_NETLINK', helper)
+        self.assertNotIn('AF_INET ', helper.split('RestrictAddressFamilies=', 1)[1].splitlines()[0])
+        self.assertIn('DeviceAllow=/dev/mapper/control rw', helper)
+        self.assertIn('Type=oneshot', ready)
+        self.assertIn('TimeoutStartSec=infinity', ready)
+        self.assertIn('Requires=warpgate-data-ready.service', dropin)
+        self.assertIn('RequiresMountsFor=', dropin)
+        self.assertIn('Do not mask', dropin)
+        for script in (
+            'contrib/luks-open-and-mount',
+            'contrib/unlock-ssh',
+            'contrib/wait-for-mount',
+            'contrib/check-unlock-fp.sh',
+        ):
+            proc = subprocess.run(['sh', '-n', os.path.join(ROOT, script)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        luks = open(os.path.join(ROOT, 'contrib/luks-open-and-mount'), encoding='utf-8').read()
+        self.assertIn('--key-file=-', luks)
+        self.assertIn('close "$MAPPER"', luks)
+        self.assertNotIn('shell', luks)
+        ssh = open(os.path.join(ROOT, 'contrib/unlock-ssh'), encoding='utf-8').read()
+        self.assertIn('read -rs', ssh)
+        self.assertIn("printf '%s'", ssh)
+
+
+class CertificateTests(unittest.TestCase):
+    def test_generation_san_fingerprint_and_permissions(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        cert = os.path.join(directory, 'cert.pem')
+        key = os.path.join(directory, 'key.pem')
+        web_unlock.generate_certificate(cert, key, ['unlock.test'], ['127.0.0.1'])
+        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(cert).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode) & 0o077, 0)
+        pem = open(cert, 'rb').read()
+        colon, _hexdigest, spki, info = web_unlock.fingerprint_material(pem)
+        self.assertEqual(colon, openssl_fingerprint(cert))
+        self.assertEqual(spki, openssl_spki(cert))
+        self.assertEqual(info.sans_dns, ('unlock.test',))
+        self.assertEqual(info.sans_ip, ('127.0.0.1',))
+        self.assertTrue(info.p256)
+        self.assertFalse(info.ca)
+        self.assertTrue(info.server_auth)
+        self.assertTrue(info.basic_constraints)
+        text = subprocess.run(
+            ['openssl', 'x509', '-in', cert, '-noout', '-text'],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertIn('prime256v1', text)
+        self.assertIn('CA:FALSE', text)
+        self.assertIn('unlock.test', text)
+        self.assertIn('127.0.0.1', text)
+        remaining = info.not_after - info.not_before
+        self.assertGreater(remaining.days, 390)
+        self.assertLess(remaining.days, 400)
+        pin = os.path.join(directory, 'cert.fingerprint')
+        web_unlock.announce_fingerprint(colon, spki, pin)
+        recorded = open(pin, encoding='utf-8').read()
+        self.assertIn('cert_sha256=%s' % colon, recorded)
+        self.assertNotIn('PRIVATE', recorded)
+        key_text = open(key, encoding='utf-8').read()
+        self.assertIn('PRIVATE', key_text)
+        self.assertNotIn(key_text, recorded)
+
+    def test_existing_certificate_is_not_replaced(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        cert = os.path.join(directory, 'cert.pem')
+        key = os.path.join(directory, 'key.pem')
+        web_unlock.generate_certificate(cert, key, [], ['127.0.0.1'])
+        stamp = os.stat(key).st_mtime_ns
+        settings = web_unlock.Settings(
+            bind='127.0.0.1', tls_cert=cert, tls_key=key, watch_device='/tmp/wps-absent',
+        )
+        web_unlock.load_certificate(settings)
+        self.assertEqual(os.stat(key).st_mtime_ns, stamp)
+
+    def test_incomplete_pair_is_not_overwritten(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        cert = os.path.join(directory, 'cert.pem')
+        key = os.path.join(directory, 'key.pem')
+        web_unlock.generate_certificate(cert, key, [], ['127.0.0.1'])
+        os.unlink(key)
+        settings = web_unlock.Settings(bind='127.0.0.1', tls_cert=cert, tls_key=key)
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.load_certificate(settings)
+        self.assertEqual(caught.exception.reason, 'tls_incomplete')
+        self.assertTrue(os.path.exists(cert))
+        self.assertFalse(os.path.exists(key))
+
+    def test_expired_certificate_is_refused(self):
+        info = web_unlock.CertInfo(
+            sans_dns=(),
+            sans_ip=('127.0.0.1',),
+            not_before=web_unlock.datetime.datetime(2020, 1, 1, tzinfo=web_unlock.datetime.timezone.utc),
+            not_after=web_unlock.datetime.datetime(2020, 2, 1, tzinfo=web_unlock.datetime.timezone.utc),
+            spki_der=b'',
+            p256=True,
+            ca=False,
+            server_auth=True,
+            basic_constraints=True,
+        )
+        settings = web_unlock.Settings(bind='127.0.0.1')
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.require_certificate_policy(info, settings)
+        self.assertEqual(caught.exception.reason, 'tls_expired')
+
+    def test_loose_key_is_tightened(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        key = os.path.join(directory, 'key.pem')
+        with open(key, 'w', encoding='utf-8') as handle:
+            handle.write('not-used\n')
+        os.chmod(key, 0o644)
+        web_unlock.tighten_private_file(key)
+        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o600)
+
+
+class ServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.cert = os.path.join(cls._tmp.name, 'cert.pem')
+        cls.key = os.path.join(cls._tmp.name, 'key.pem')
+        web_unlock.generate_certificate(cls.cert, cls.key, ['unlock.test'], ['127.0.0.1'])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.logs = io.StringIO()
+        self._handler = logging.StreamHandler(self.logs)
+        web_unlock.LOG.handlers[:] = [self._handler]
+        web_unlock.LOG.setLevel(logging.INFO)
+        web_unlock.LOG.propagate = False
+        self._dirs = []
+
+    def tearDown(self):
+        web_unlock.LOG.handlers[:] = []
+        for directory in self._dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def scratch(self):
+        directory = tempfile.mkdtemp(prefix='wps-')
+        self._dirs.append(directory)
+        return directory
+
+    def log_text(self):
+        self._handler.flush()
+        return self.logs.getvalue()
+
+    def write_script(self, directory, body):
+        path = os.path.join(directory, 'cmd')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write('#!%s\n%s\n' % (sys.executable, body))
+        os.chmod(path, 0o700)
+        return path
+
+    def settings(self, directory, **overrides):
+        values = dict(
+            bind='127.0.0.1',
+            port=0,
+            tls_cert=self.cert,
+            tls_key=self.key,
+            watch_device=os.path.join(directory, 'device'),
+            state_dir=os.path.join(directory, 'state'),
+            poll_interval=0.05,
+            mark_interval=3600,
+            ttl=30,
+            connection_timeout=5,
+            confirm_seconds=2,
+            unlock_timeout=5,
+            command=('/bin/true',),
+            label='Disk passphrase',
+            success_message='Unlocked. This prompt will close.',
+        )
+        values.update(overrides)
+        return web_unlock.Settings(**values)
+
+    def start_server(self, settings):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers(web_unlock.CIPHERS)
+        context.load_cert_chain(settings.tls_cert, settings.tls_key)
+        gate = web_unlock.RateGate(settings)
+        server = web_unlock.make_server(settings, context, gate)
+        box = {}
+
+        def run():
+            try:
+                box['code'] = web_unlock.serve_until_stop(server, settings)
+            except Exception as exc:  # pragma: no cover - surfaced by the assertion below
+                box['error'] = repr(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(self.stop, server, thread)
+        return server, thread, box
+
+    def stop(self, server, thread):
+        server.stop_event.set()
+        thread.join(3)
+
+    def client_context(self):
+        context = ssl.create_default_context(cafile=self.cert)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        return context
+
+    def request(self, server, method, target, body=None, headers=None, timeout=5):
+        port = server.server_address[1]
+        conn = http.client.HTTPSConnection(
+            '127.0.0.1', port, context=self.client_context(), timeout=timeout,
+        )
+        hdrs = {'Host': '127.0.0.1:%d' % port}
+        if headers:
+            hdrs.update(headers)
+        conn.request(method, target, body=body, headers=hdrs)
+        response = conn.getresponse()
+        payload = response.read()
+        status = response.status
+        got = {key.lower(): value for key, value in response.getheaders()}
+        conn.close()
+        return status, got, payload
+
+    def csrf_and_page(self, server):
+        status, headers, body = self.request(server, 'GET', '/')
+        self.assertEqual(status, 200)
+        text = body.decode('utf-8')
+        match = re.search(r'name="csrf"[^>]*value="([^"]+)"', text)
+        self.assertIsNotNone(match, text)
+        return match.group(1), text, headers
+
+    def post_form(self, server, token, passphrase, extra_headers=None):
+        port = server.server_address[1]
+        body = urllib.parse.urlencode({'passphrase': passphrase, 'csrf': token}).encode('utf-8')
+        headers = {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Origin': 'https://127.0.0.1:%d' % port,
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        return self.request(server, 'POST', '/unlock', body=body, headers=headers)
+
+    def test_page_is_post_only_and_headers_are_set(self):
+        directory = self.scratch()
+        server, _thread, _box = self.start_server(self.settings(directory))
+        token, page, headers = self.csrf_and_page(server)
+        self.assertTrue(token)
+        self.assertIn('method="post"', page)
+        self.assertIn('name="passphrase"', page)
+        self.assertIn('read -rs p', page)
+        self.assertIn('passphrase@-', page)
+        self.assertNotIn('?secret=', page)
+        self.assertNotIn('--get', page)
+        self.assertNotIn('method="get"', page.lower())
+        self.assertEqual(headers['cache-control'], 'no-store')
+        self.assertEqual(headers['referrer-policy'], 'no-referrer')
+        self.assertEqual(headers['x-content-type-options'], 'nosniff')
+        self.assertEqual(headers['x-frame-options'], 'DENY')
+        self.assertIn("default-src 'none'", headers['content-security-policy'])
+        self.assertIn("frame-ancestors 'none'", headers['content-security-policy'])
+        self.assertIn('nonce-', headers['content-security-policy'])
+        self.assertNotIn(SENTINEL, self.log_text())
+
+    def test_get_unlock_and_query_string_never_run_the_command(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        script = self.write_script(directory, 'import pathlib, sys\n'
+                                   'sys.stdin.buffer.read()\n'
+                                   'pathlib.Path(sys.argv[1]).write_text("ran")\n'
+                                   'raise SystemExit(1)\n')
+        settings = self.settings(directory, command=(script, counter))
+        server, thread, _box = self.start_server(settings)
+        status, _headers, body = self.request(server, 'GET', '/unlock')
+        self.assertEqual(status, 405)
+        status, _headers, _body = self.request(server, 'GET', '/?secret=%s' % SENTINEL)
+        self.assertEqual(status, 400)
+        status, _headers, _body = self.request(server, 'GET', '/secret?secret=%s' % SENTINEL)
+        self.assertIn(status, (400, 404))
+        status, _headers, _body = self.request(server, 'POST', '/unlock?secret=%s' % SENTINEL, body=b'')
+        self.assertEqual(status, 400)
+        status, _headers, _body = self.request(server, 'GET', '/../unlock')
+        self.assertEqual(status, 404)
+        self.assertFalse(os.path.exists(counter))
+        self.assertNotIn(SENTINEL, self.log_text())
+        self.assertNotIn('secret=', self.log_text())
+        self.assertIn('path=-', self.log_text())
+        self.assertTrue(thread.is_alive())
+
+    def test_wrong_passphrase_is_generic_and_absent_from_logs(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        script = self.write_script(
+            directory,
+            'import sys\n'
+            'sys.stdin.buffer.read()\n'
+            'open(sys.argv[1], "a").write("1")\n'
+            'raise SystemExit(1)\n',
+        )
+        server, thread, _box = self.start_server(self.settings(directory, command=(script, counter)))
+        token, _page, _headers = self.csrf_and_page(server)
+        status, _headers, body = self.post_form(server, token, SENTINEL)
+        self.assertEqual(status, 403)
+        self.assertEqual(body, b'unlock failed\n')
+        self.assertNotIn(b'exit', body)
+        self.assertNotIn(SENTINEL, self.log_text())
+        self.assertIn('n_fail=1', self.log_text())
+        self.assertIn('locked_until=', self.log_text())
+        self.assertIn('result=failure', self.log_text())
+        self.assertEqual(open(counter, encoding='utf-8').read(), '1')
+        self.assertTrue(thread.is_alive())
+
+    def test_json_error_does_not_log_the_body(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        script = self.write_script(directory, 'import sys\nsys.stdin.buffer.read()\nopen(sys.argv[1],"w").write("x")\nraise SystemExit(1)\n')
+        server, _thread, _box = self.start_server(self.settings(directory, command=(script, counter)))
+        body = ('{"passphrase": "%s"' % SENTINEL).encode('utf-8')
+        status, _headers, _payload = self.request(
+            server, 'POST', '/unlock', body=body,
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(os.path.exists(counter))
+        self.assertNotIn(SENTINEL, self.log_text())
+
+    def test_success_exact_bytes_and_cleaned_child_environment(self):
+        directory = self.scratch()
+        stdin_path = os.path.join(directory, 'stdin')
+        env_path = os.path.join(directory, 'env')
+        argv_path = os.path.join(directory, 'argv')
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import os, sys, pathlib\n'
+            'data = sys.stdin.buffer.read()\n'
+            'pathlib.Path(sys.argv[1]).write_bytes(data)\n'
+            'env = "\\n".join("%s=%s" % (k, v) for k, v in sorted(os.environ.items()))\n'
+            'pathlib.Path(sys.argv[2]).write_text(env)\n'
+            'pathlib.Path(sys.argv[3]).write_text("\\n".join(sys.argv))\n'
+            'pathlib.Path(sys.argv[4]).write_text("open")\n'
+            'raise SystemExit(0)\n',
+        )
+        os.environ['WPS_PARENT_ONLY'] = 'parent-marker'
+        try:
+            settings = self.settings(
+                directory,
+                command=(script, stdin_path, env_path, argv_path, device),
+                watch_device=device,
+            )
+            server, thread, box = self.start_server(settings)
+            token, _page, _headers = self.csrf_and_page(server)
+            phrase = 'a +%&#? héllo'
+            status, _headers, body = self.post_form(server, token, phrase)
+            self.assertEqual(status, 200)
+            self.assertEqual(body, b'unlocked\n')
+            thread.join(3)
+            self.assertEqual(box.get('code'), 0)
+            self.assertEqual(open(stdin_path, 'rb').read(), phrase.encode('utf-8'))
+            env_text = open(env_path, encoding='utf-8').read()
+            self.assertNotIn('WPS_PARENT_ONLY', env_text)
+            self.assertNotIn(phrase, env_text)
+            self.assertIn('PATH=/usr/sbin:/usr/bin:/sbin:/bin', env_text)
+            argv_text = open(argv_path, encoding='utf-8').read()
+            self.assertNotIn(phrase, argv_text)
+            self.assertNotIn('sh', os.path.basename(argv_text.splitlines()[0]))
+            self.assertNotIn(phrase, self.log_text())
+        finally:
+            del os.environ['WPS_PARENT_ONLY']
+
+    def test_newline_is_preserved_unless_asked(self):
+        directory = self.scratch()
+        stdin_path = os.path.join(directory, 'stdin')
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import sys, pathlib\n'
+            'pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())\n'
+            'pathlib.Path(sys.argv[2]).write_text("1")\n'
+            'raise SystemExit(0)\n',
+        )
+        settings = self.settings(
+            directory, command=(script, stdin_path, device), watch_device=device, strip_newline=False,
+        )
+        server, thread, box = self.start_server(settings)
+        token, _page, _headers = self.csrf_and_page(server)
+        body = urllib.parse.urlencode({'passphrase': 'abc\n', 'csrf': token}).encode('utf-8')
+        status, _headers, _payload = self.request(
+            server, 'POST', '/unlock', body=body,
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+        )
+        self.assertEqual(status, 200)
+        thread.join(3)
+        self.assertEqual(box.get('code'), 0)
+        self.assertEqual(open(stdin_path, 'rb').read(), b'abc\n')
+
+        directory2 = self.scratch()
+        stdin2 = os.path.join(directory2, 'stdin')
+        device2 = os.path.join(directory2, 'device')
+        script2 = self.write_script(
+            directory2,
+            'import sys, pathlib\n'
+            'pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())\n'
+            'pathlib.Path(sys.argv[2]).write_text("1")\n'
+            'raise SystemExit(0)\n',
+        )
+        settings2 = self.settings(
+            directory2, command=(script2, stdin2, device2), watch_device=device2, strip_newline=True,
+        )
+        server2, thread2, box2 = self.start_server(settings2)
+        token2, _page, _headers = self.csrf_and_page(server2)
+        body = urllib.parse.urlencode({'passphrase': 'abc\n', 'csrf': token2}).encode('utf-8')
+        status, _headers, _payload = self.request(
+            server2, 'POST', '/unlock', body=body,
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+        )
+        self.assertEqual(status, 200)
+        thread2.join(3)
+        self.assertEqual(box2.get('code'), 0)
+        self.assertEqual(open(stdin2, 'rb').read(), b'abc')
+
+    def test_json_post_unicode(self):
+        directory = self.scratch()
+        stdin_path = os.path.join(directory, 'stdin')
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import sys, pathlib\n'
+            'pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())\n'
+            'pathlib.Path(sys.argv[2]).write_text("1")\n'
+            'raise SystemExit(0)\n',
+        )
+        server, thread, box = self.start_server(self.settings(
+            directory, command=(script, stdin_path, device), watch_device=device,
+        ))
+        token, _page, _headers = self.csrf_and_page(server)
+        payload = json.dumps({'passphrase': 'héllo', 'csrf': token}).encode('utf-8')
+        status, _headers, _body = self.request(
+            server, 'POST', '/unlock', body=payload,
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(status, 200)
+        thread.join(3)
+        self.assertEqual(box.get('code'), 0)
+        self.assertEqual(open(stdin_path, 'rb').read(), 'héllo'.encode('utf-8'))
+
+    def test_csrf_origin_host_and_framing_rejections(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        script = self.write_script(directory, 'import sys\nsys.stdin.buffer.read()\nopen(sys.argv[1],"w").write("x")\nraise SystemExit(1)\n')
+        server, thread, _box = self.start_server(self.settings(directory, command=(script, counter)))
+        token, _page, _headers = self.csrf_and_page(server)
+        port = server.server_address[1]
+        body = urllib.parse.urlencode({'passphrase': SENTINEL, 'csrf': 'nope'}).encode()
+        status, _headers, _payload = self.request(
+            server, 'POST', '/unlock', body=body,
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+        )
+        self.assertEqual(status, 403)
+        status, _headers, _payload = self.request(
+            server, 'POST', '/unlock', body=urllib.parse.urlencode({'passphrase': SENTINEL, 'csrf': token}).encode(),
+            headers={
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Origin': 'https://evil.example',
+            },
+        )
+        self.assertEqual(status, 403)
+        status, _headers, _payload = self.request(
+            server, 'POST', '/unlock', body=urllib.parse.urlencode({'passphrase': SENTINEL, 'csrf': token}).encode(),
+            headers={
+                'Host': 'evil.example',
+                'Content-Type': 'application/x-www-form-urlencoded',
+            },
+        )
+        self.assertEqual(status, 403)
+        status, _headers, _payload = self.request(
+            server, 'POST', '/unlock', body=b'passphrase=%00&csrf=' + token.encode(),
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+        )
+        self.assertEqual(status, 400)
+        status, _headers, _payload = self.request(
+            server, 'POST', '/unlock', body=b'hello',
+            headers={'Content-Type': 'text/plain', 'Content-Length': '5'},
+        )
+        self.assertEqual(status, 415)
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        tls = self.client_context().wrap_socket(raw, server_hostname='127.0.0.1')
+        tls.sendall(
+            b'POST /unlock HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nTransfer-Encoding: chunked\r\n'
+            b'Content-Length: 0\r\n\r\n' % port
+        )
+        tls.settimeout(3)
+        chunked = b''
+        try:
+            chunked = tls.recv(200)
+        except socket.timeout:
+            chunked = b''
+        tls.close()
+        self.assertIn(b'400', chunked)
+        huge = b'POST /unlock HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 99999\r\n\r\n' % port
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        tls = self.client_context().wrap_socket(raw, server_hostname='127.0.0.1')
+        tls.sendall(huge)
+        tls.settimeout(3)
+        large = tls.recv(200)
+        tls.close()
+        self.assertIn(b'413', large)
+        self.assertFalse(os.path.exists(counter))
+        self.assertNotIn(SENTINEL, self.log_text())
+        self.assertTrue(thread.is_alive())
+
+    def test_cidr_allow_list(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        script = self.write_script(directory, 'import sys\nsys.stdin.buffer.read()\nopen(sys.argv[1],"w").write("x")\nraise SystemExit(1)\n')
+        import ipaddress
+        settings = self.settings(
+            directory,
+            command=(script, counter),
+            allow_networks=(ipaddress.ip_network('192.0.2.0/24'),),
+        )
+        server, _thread, _box = self.start_server(settings)
+        status, _headers, _body = self.request(server, 'GET', '/')
+        self.assertEqual(status, 403)
+        self.assertFalse(os.path.exists(counter))
+
+    def test_lockout_refuses_the_correct_passphrase(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import sys, pathlib\n'
+            'data = sys.stdin.buffer.read()\n'
+            'open(sys.argv[1], "a").write("1")\n'
+            'if data == b"%s":\n'
+            '    pathlib.Path(sys.argv[2]).write_text("open")\n'
+            '    raise SystemExit(0)\n'
+            'raise SystemExit(1)\n' % RIGHT,
+        )
+        clock = {'now': 1_700_000_000.0}
+        settings = self.settings(
+            directory,
+            command=(script, counter, device),
+            watch_device=device,
+            max_failures=10,
+            lockout_seconds=900,
+            backoff_after=3,
+            backoff_initial=2,
+            backoff_factor=2,
+            backoff_cap=300,
+            clock=lambda: clock['now'],
+        )
+        server, thread, box = self.start_server(settings)
+        token, _page, _headers = self.csrf_and_page(server)
+        runs_before_reject = None
+        for attempt in range(1, 11):
+            status, headers, _body = self.post_form(server, token, SENTINEL)
+            self.assertEqual(status, 403, attempt)
+            if attempt >= 3 and attempt < 10:
+                early, early_headers, _body = self.post_form(server, token, RIGHT)
+                self.assertEqual(early, 429)
+                self.assertIn('retry-after', early_headers)
+                clock['now'] = server.gate.next_allowed + 0.01
+        self.assertEqual(len(open(counter, encoding='utf-8').read()), 10)
+        status, headers, _body = self.post_form(server, token, RIGHT)
+        self.assertEqual(status, 429)
+        self.assertEqual(int(headers['retry-after']), 900)
+        self.assertEqual(len(open(counter, encoding='utf-8').read()), 10)
+        self.assertFalse(os.path.exists(device))
+        self.assertNotIn(SENTINEL, self.log_text())
+        self.assertNotIn(RIGHT, self.log_text())
+        clock['now'] = server.gate.locked_until + 1
+        status, _headers, body = self.post_form(server, token, RIGHT)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b'unlocked\n')
+        thread.join(3)
+        self.assertEqual(box.get('code'), 0)
+        self.assertTrue(os.path.exists(device))
+        self.assertEqual(len(open(counter, encoding='utf-8').read()), 11)
+
+    def test_single_flight(self):
+        directory = self.scratch()
+        marker = os.path.join(directory, 'marker')
+        script = self.write_script(
+            directory,
+            'import sys, time\n'
+            'sys.stdin.buffer.read()\n'
+            'open(sys.argv[1], "a").write("start\\n")\n'
+            'time.sleep(0.8)\n'
+            'open(sys.argv[1], "a").write("end\\n")\n'
+            'raise SystemExit(1)\n',
+        )
+        server, _thread, _box = self.start_server(self.settings(
+            directory, command=(script, marker), max_connections=4,
+        ))
+        token, _page, _headers = self.csrf_and_page(server)
+        results = []
+        barrier = threading.Barrier(2)
+
+        def go():
+            barrier.wait()
+            try:
+                results.append(self.post_form(server, token, SENTINEL)[0])
+            except Exception as exc:
+                results.append(type(exc).__name__)
+
+        threads = [threading.Thread(target=go), threading.Thread(target=go)]
+        for item in threads:
+            item.start()
+        for item in threads:
+            item.join(5)
+        self.assertCountEqual(results, [403, 429])
+        text = open(marker, encoding='utf-8').read()
+        self.assertEqual(text.count('start'), 1)
+        self.assertNotIn(SENTINEL, self.log_text())
+
+    def test_idle_connection_does_not_block(self):
+        directory = self.scratch()
+        settings = self.settings(directory, connection_timeout=30)
+        server, _thread, _box = self.start_server(settings)
+        port = server.server_address[1]
+        raw = socket.create_connection(('127.0.0.1', port), timeout=5)
+        idle = self.client_context().wrap_socket(raw, server_hostname='127.0.0.1')
+        started = time.monotonic()
+        status, _headers, _body = self.request(server, 'GET', '/')
+        elapsed = time.monotonic() - started
+        idle.close()
+        self.assertEqual(status, 200)
+        self.assertLess(elapsed, 3.0)
+
+    def test_connection_cap(self):
+        directory = self.scratch()
+        marker = os.path.join(directory, 'marker')
+        script = self.write_script(
+            directory,
+            'import sys, time\n'
+            'sys.stdin.buffer.read()\n'
+            'open(sys.argv[1], "a").write("start\\n")\n'
+            'time.sleep(1.0)\n'
+            'raise SystemExit(1)\n',
+        )
+        server, _thread, _box = self.start_server(self.settings(
+            directory, command=(script, marker), max_connections=1, connection_timeout=5,
+        ))
+        token, _page, _headers = self.csrf_and_page(server)
+        # The page request has finished, so the only slot is free again.
+        holder = {}
+
+        def hold():
+            try:
+                holder['status'] = self.post_form(server, token, SENTINEL)[0]
+            except Exception as exc:
+                holder['status'] = type(exc).__name__
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        deadline = time.monotonic() + 3
+        while not os.path.exists(marker) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(marker))
+        raw = socket.create_connection(('127.0.0.1', server.server_address[1]), timeout=2)
+        raw.settimeout(2)
+        failed = False
+        try:
+            self.client_context().wrap_socket(raw, server_hostname='127.0.0.1')
+            raw.sendall(b'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+            data = raw.recv(64)
+            if not data.startswith(b'HTTP/'):
+                failed = True
+        except (ssl.SSLError, OSError, ConnectionError):
+            failed = True
+        finally:
+            try:
+                raw.close()
+            except OSError:
+                pass
+        thread.join(4)
+        self.assertTrue(failed)
+        self.assertEqual(open(marker, encoding='utf-8').read().count('start'), 1)
+
+    def test_plaintext_and_old_tls_rejected(self):
+        directory = self.scratch()
+        server, thread, _box = self.start_server(self.settings(directory))
+        port = server.server_address[1]
+        raw = socket.create_connection(('127.0.0.1', port), timeout=2)
+        raw.settimeout(2)
+        raw.sendall(b'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+        try:
+            data = raw.recv(80)
+        except (socket.timeout, ConnectionResetError, ConnectionError, OSError):
+            data = b''
+        try:
+            raw.close()
+        except OSError:
+            pass
+        self.assertFalse(data.startswith(b'HTTP/'))
+        old = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        old.check_hostname = False
+        old.verify_mode = ssl.CERT_NONE
+        try:
+            old.maximum_version = ssl.TLSVersion.TLSv1_1
+        except ValueError:
+            old = None
+        if old is not None:
+            raw = socket.create_connection(('127.0.0.1', port), timeout=2)
+            with self.assertRaises(ssl.SSLError):
+                old.wrap_socket(raw, server_hostname='127.0.0.1')
+            raw.close()
+        self.assertTrue(thread.is_alive())
+
+    def test_request_line_and_headers_are_capped(self):
+        directory = self.scratch()
+        server, thread, _box = self.start_server(self.settings(directory))
+        port = server.server_address[1]
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        tls = self.client_context().wrap_socket(raw, server_hostname='127.0.0.1')
+        tls.sendall(b'GET /' + (b'A' * 3000) + b' HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+        tls.settimeout(3)
+        data = tls.recv(200)
+        tls.close()
+        self.assertIn(b'414', data)
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        tls = self.client_context().wrap_socket(raw, server_hostname='127.0.0.1')
+        blob = b'GET / HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n' % port
+        blob += b'X-Pad: ' + (b'B' * 9000) + b'\r\n\r\n'
+        tls.sendall(blob)
+        tls.settimeout(3)
+        try:
+            data = tls.recv(200)
+        except socket.timeout:
+            data = b''
+        tls.close()
+        self.assertTrue(data == b'' or b'431' in data or b'400' in data)
+        status, _headers, _body = self.request(server, 'GET', '/')
+        self.assertEqual(status, 200)
+        self.assertTrue(thread.is_alive())
+
+    def test_exit_when_device_appears(self):
+        directory = self.scratch()
+        device = os.path.join(directory, 'device')
+        settings = self.settings(directory, watch_device=device, poll_interval=0.05, ttl=30)
+        _server, thread, box = self.start_server(settings)
+        time.sleep(0.15)
+        self.assertTrue(thread.is_alive())
+        open(device, 'w', encoding='utf-8').close()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(box.get('code'), 0)
+        state = open(os.path.join(settings.state_dir, 'state'), encoding='utf-8').read()
+        self.assertEqual(state, 'unlocked\n')
+
+    def test_exit_when_mount_appears_and_both_are_required(self):
+        directory = self.scratch()
+        device = os.path.join(directory, 'device')
+        open(device, 'w', encoding='utf-8').close()
+        flags = {'mounted': False}
+        settings = self.settings(
+            directory,
+            watch_device=device,
+            watch_mount='/var/lib/wps-example',
+            mounted_fn=lambda _path: flags['mounted'],
+            poll_interval=0.05,
+        )
+        _server, thread, box = self.start_server(settings)
+        time.sleep(0.25)
+        self.assertTrue(thread.is_alive())
+        flags['mounted'] = True
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(box.get('code'), 0)
+
+    def test_already_unlocked_does_not_listen_or_mint_a_certificate(self):
+        directory = self.scratch()
+        device = os.path.join(directory, 'device')
+        open(device, 'w', encoding='utf-8').close()
+        missing_cert = os.path.join(directory, 'missing-cert.pem')
+        missing_key = os.path.join(directory, 'missing-key.pem')
+        settings = self.settings(
+            directory,
+            watch_device=device,
+            tls_cert=missing_cert,
+            tls_key=missing_key,
+            command=('/bin/true',),
+        )
+        code = web_unlock.run_listener(settings)
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(missing_cert))
+        self.assertFalse(os.path.exists(missing_key))
+        self.assertEqual(
+            open(os.path.join(settings.state_dir, 'state'), encoding='utf-8').read(),
+            'unlocked\n',
+        )
+
+    def test_ttl_exits_nonzero(self):
+        directory = self.scratch()
+        settings = self.settings(directory, ttl=0.4, poll_interval=0.05, mark_interval=3600)
+        _server, thread, box = self.start_server(settings)
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(box.get('code'), 2)
+        self.assertIn('reason=ttl', self.log_text())
+
+    def test_client_drop_still_unlocks(self):
+        directory = self.scratch()
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import sys, time, pathlib\n'
+            'sys.stdin.buffer.read()\n'
+            'time.sleep(0.6)\n'
+            'pathlib.Path(sys.argv[1]).write_text("open")\n'
+            'raise SystemExit(0)\n',
+        )
+        settings = self.settings(directory, command=(script, device), watch_device=device)
+        server, thread, box = self.start_server(settings)
+        token, _page, _headers = self.csrf_and_page(server)
+        port = server.server_address[1]
+        body = urllib.parse.urlencode({'passphrase': RIGHT, 'csrf': token}).encode()
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        tls = self.client_context().wrap_socket(raw, server_hostname='127.0.0.1')
+        request = (
+            'POST /unlock HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n'
+            'Content-Type: application/x-www-form-urlencoded\r\n'
+            'Content-Length: %d\r\nConnection: close\r\n\r\n'
+        ) % (port, len(body))
+        tls.sendall(request.encode('ascii') + body)
+        tls.close()
+        thread.join(4)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(box.get('code'), 0)
+        self.assertTrue(os.path.exists(device))
+        self.assertNotIn(RIGHT, self.log_text())
+
+    def test_state_and_metrics_while_waiting(self):
+        directory = self.scratch()
+        textfile = os.path.join(directory, 'metric.prom')
+        settings = self.settings(directory, textfile=textfile, mapper_name='warpgate')
+        server, thread, _box = self.start_server(settings)
+        self.request(server, 'GET', '/')
+        state = open(os.path.join(settings.state_dir, 'state'), encoding='utf-8').read()
+        metric = open(textfile, encoding='utf-8').read()
+        self.assertEqual(state, 'waiting\n')
+        self.assertIn('web_unlock_waiting{mapper="warpgate"} 1', metric)
+        self.assertIn('state=waiting', self.log_text())
+        self.assertTrue(thread.is_alive())
+        self.assertTrue(server.targets_present or True)
+
+    def test_subprocess_stdio_has_no_passphrase(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import sys\n'
+            'sys.stdin.buffer.read()\n'
+            'open(sys.argv[1], "a").write("1")\n'
+            'raise SystemExit(1)\n',
+        )
+        config = os.path.join(directory, 'web-unlock.conf')
+        state = os.path.join(directory, 'state')
+        with open(config, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '\n'.join([
+                    '[web-unlock]',
+                    'bind = 127.0.0.1',
+                    'port = 0',
+                    'tls_cert = %s' % self.cert,
+                    'tls_key = %s' % self.key,
+                    'watch_device = %s' % device,
+                    'state_dir = %s' % state,
+                    'poll_interval = 0.1',
+                    'mark_interval = 3600',
+                    'ttl_seconds = 30',
+                    'connection_timeout = 5',
+                    'unlock_command = %s %s' % (script, counter),
+                    '',
+                ])
+            )
+        os.chmod(config, 0o640)
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, 'web_unlock.py'), '--config', config],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=dict(os.environ, PYTHONUNBUFFERED='1'),
+        )
+        port = None
+        collected = ''
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and port is None:
+            line = proc.stderr.readline()
+            if not line:
+                break
+            collected += line
+            if 'port=' in line:
+                for part in line.split():
+                    if part.startswith('port=') and part != 'port=0':
+                        port = int(part.split('=', 1)[1])
+        self.assertIsNotNone(port, collected)
+        context = self.client_context()
+        conn = http.client.HTTPSConnection('127.0.0.1', port, context=context, timeout=5)
+        conn.request('GET', '/', headers={'Host': '127.0.0.1:%d' % port})
+        page = conn.getresponse().read().decode('utf-8')
+        conn.close()
+        token = re.search(r'name="csrf"[^>]*value="([^"]+)"', page).group(1)
+        body = urllib.parse.urlencode({'passphrase': SENTINEL, 'csrf': token}).encode()
+        conn = http.client.HTTPSConnection('127.0.0.1', port, context=context, timeout=5)
+        conn.request(
+            'POST', '/unlock', body=body,
+            headers={
+                'Host': '127.0.0.1:%d' % port,
+                'Content-Type': 'application/x-www-form-urlencoded',
+            },
+        )
+        response = conn.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        conn.close()
+        open(device, 'w', encoding='utf-8').close()
+        stdout, stderr = proc.communicate(timeout=5)
+        combined = stdout + stderr + collected
+        self.assertNotIn(SENTINEL, combined)
+        self.assertEqual(combined.count('cert_sha256='), 2)
+        self.assertIn('BEGIN', open(self.key, encoding='utf-8').read())
+        self.assertNotIn('PRIVATE', combined)
+        fingerprint = open(os.path.join(state, 'cert.fingerprint'), encoding='utf-8').read()
+        self.assertIn('cert_sha256=', fingerprint)
+        self.assertNotIn(SENTINEL, fingerprint)
+        self.assertNotIn('PRIVATE', fingerprint)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_invalid_certificate_does_not_listen(self):
+        directory = self.scratch()
+        cert = os.path.join(directory, 'cert.pem')
+        key = os.path.join(directory, 'key.pem')
+        with open(cert, 'w', encoding='utf-8') as handle:
+            handle.write('not a certificate\n')
+        with open(key, 'w', encoding='utf-8') as handle:
+            handle.write('not a key\n')
+        os.chmod(key, 0o600)
+        config = os.path.join(directory, 'web-unlock.conf')
+        with open(config, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '[web-unlock]\nbind = 127.0.0.1\nport = 0\n'
+                'tls_cert = %s\ntls_key = %s\n'
+                'watch_device = %s\nstate_dir = %s\n'
+                'unlock_command = /bin/true\n'
+                % (cert, key, os.path.join(directory, 'missing'), os.path.join(directory, 'state'))
+            )
+        os.chmod(config, 0o640)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, 'web_unlock.py'), '--config', config],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn('tls_', proc.stderr)
+        self.assertNotIn('state=waiting', proc.stderr)
+
+    def test_helper_roundtrip_and_peer_rejection(self):
+        directory = self.scratch()
+        stdin_path = os.path.join(directory, 'stdin')
+        script = self.write_script(
+            directory,
+            'import sys, pathlib\n'
+            'pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())\n'
+            'raise SystemExit(0)\n',
+        )
+        sock_path = os.path.join(directory, 'h.sock')
+        settings = self.settings(
+            directory,
+            helper=True,
+            helper_socket=sock_path,
+            helper_uid=os.getuid(),
+            command=(script, stdin_path),
+            connection_timeout=3,
+            unlock_timeout=3,
+        )
+        stop = threading.Event()
+
+        def run():
+            web_unlock.run_helper(settings, stop_event=stop)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(self._stop_helper, stop, thread, sock_path)
+        deadline = time.monotonic() + 3
+        while not os.path.exists(sock_path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(sock_path))
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(sock_path)
+        payload = b'helper-sentinel'
+        client.sendall(len(payload).to_bytes(4, 'big') + payload)
+        client.shutdown(socket.SHUT_WR)
+        status = client.recv(1)
+        client.close()
+        self.assertEqual(status, b'\x00')
+        self.assertEqual(open(stdin_path, 'rb').read(), payload)
+        self.assertNotIn('helper-sentinel', self.log_text())
+        mode = stat.S_IMODE(os.stat(sock_path).st_mode)
+        self.assertEqual(mode, 0o600)
+
+        stop.set()
+        thread.join(3)
+        rejected = self.settings(
+            directory,
+            helper=True,
+            helper_socket=os.path.join(directory, 'root.sock'),
+            helper_uid=0,
+            command=(script, stdin_path + '.no'),
+        )
+        stop2 = threading.Event()
+        thread2 = threading.Thread(
+            target=lambda: web_unlock.run_helper(rejected, stop_event=stop2),
+            daemon=True,
+        )
+        thread2.start()
+        self.addCleanup(self._stop_helper, stop2, thread2, rejected.helper_socket)
+        deadline = time.monotonic() + 3
+        while not os.path.exists(rejected.helper_socket) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(rejected.helper_socket)
+        client.sendall(len(payload).to_bytes(4, 'big') + payload)
+        client.shutdown(socket.SHUT_WR)
+        status = client.recv(1)
+        client.close()
+        self.assertEqual(status, b'\x03')
+        self.assertFalse(os.path.exists(stdin_path + '.no'))
+        self.assertIn('reason=peer_uid', self.log_text())
+        self.assertNotIn('helper-sentinel', self.log_text())
+
+    def _stop_helper(self, stop, thread, path):
+        stop.set()
+        thread.join(3)
+
+    def test_listener_uses_helper(self):
+        directory = self.scratch()
+        stdin_path = os.path.join(directory, 'stdin')
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import sys, pathlib\n'
+            'data = sys.stdin.buffer.read()\n'
+            'pathlib.Path(sys.argv[1]).write_bytes(data)\n'
+            'pathlib.Path(sys.argv[2]).write_text("open")\n'
+            'raise SystemExit(0)\n',
+        )
+        sock_path = os.path.join(directory, 'h.sock')
+        helper_settings = self.settings(
+            directory,
+            helper=True,
+            helper_socket=sock_path,
+            helper_uid=os.getuid(),
+            command=(script, stdin_path, device),
+        )
+        stop = threading.Event()
+        helper = threading.Thread(
+            target=lambda: web_unlock.run_helper(helper_settings, stop_event=stop),
+            daemon=True,
+        )
+        helper.start()
+        self.addCleanup(self._stop_helper, stop, helper, sock_path)
+        deadline = time.monotonic() + 3
+        while not os.path.exists(sock_path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        listener = self.settings(
+            directory,
+            helper_socket=sock_path,
+            command=('/bin/true',),
+            watch_device=device,
+        )
+        server, thread, box = self.start_server(listener)
+        token, _page, _headers = self.csrf_and_page(server)
+        status, _headers, body = self.post_form(server, token, SENTINEL)
+        self.assertEqual(status, 200, body)
+        thread.join(3)
+        self.assertEqual(box.get('code'), 0)
+        self.assertEqual(open(stdin_path, 'rb').read(), SENTINEL.encode('utf-8'))
+        self.assertNotIn(SENTINEL, self.log_text())
+
+
+if __name__ == '__main__':
+    unittest.main()

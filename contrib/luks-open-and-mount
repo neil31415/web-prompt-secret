@@ -1,0 +1,43 @@
+#!/bin/sh
+# Open a LUKS2 volume and mount it. The passphrase is read from stdin
+# exactly, with no newline stripping, because --key-file=- keeps every byte.
+# On mount failure the mapper is closed so a half-open volume is not left behind.
+# A volume that is already open is left alone (open fails, and this script
+# does not close it).
+set -eu
+
+if [ "$#" -ne 3 ]; then
+  echo "usage: luks-open-and-mount CONTAINER MAPPER MOUNTPOINT" >&2
+  exit 2
+fi
+
+CONTAINER=$1
+MAPPER=$2
+MOUNTPOINT=$3
+
+if [ -x /sbin/cryptsetup ]; then
+  CRYPTSETUP=/sbin/cryptsetup
+elif [ -x /usr/sbin/cryptsetup ]; then
+  CRYPTSETUP=/usr/sbin/cryptsetup
+else
+  echo "cryptsetup not found" >&2
+  exit 1
+fi
+
+if [ -x /bin/mount ]; then
+  MOUNT=/bin/mount
+elif [ -x /usr/bin/mount ]; then
+  MOUNT=/usr/bin/mount
+else
+  echo "mount not found" >&2
+  exit 1
+fi
+
+if ! "$CRYPTSETUP" open --type luks2 --key-file=- "$CONTAINER" "$MAPPER"; then
+  exit 1
+fi
+
+if ! "$MOUNT" "/dev/mapper/$MAPPER" "$MOUNTPOINT"; then
+  "$CRYPTSETUP" close "$MAPPER" || true
+  exit 1
+fi

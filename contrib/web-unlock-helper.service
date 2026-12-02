@@ -1,0 +1,65 @@
+# Privileged unlock helper. No IP network. Reads one passphrase per
+# connection from a root-only UNIX socket and runs the configured command
+# with that passphrase on stdin.
+#
+# RELAXATIONS (required for a host-visible mount):
+# ProtectSystem=, ProtectHome=, and PrivateTmp= each put the process in a
+# private mount namespace. A filesystem mounted there is invisible to other
+# services and disappears when this process exits, so those three are off.
+# PrivateDevices= is off so cryptsetup can see the real device nodes.
+# SystemCallFilter adds @mount because @system-service on systemd 255 does
+# not include mount or umount2. CAP_IPC_LOCK is added so cryptsetup can
+# mlock the passphrase; the rest of the bounding set is the review's list.
+# RestrictAddressFamilies has AF_UNIX and AF_NETLINK only (device-mapper).
+# There is no AF_INET. If cryptsetup fails with EPERM or SIGSYS, the next
+# place to look is a missing DeviceAllow= for the container's block device
+# and, only if journald reports a blocked mknod, adding that syscall.
+# MemoryDenyWriteExecute=yes applies to cryptsetup as well; if a build of
+# cryptsetup refuses to start under it, set it to no and record why.
+
+[Unit]
+Description=Privileged helper for the HTTPS unlock prompt
+Before=web-unlock.service
+DefaultDependencies=yes
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/web-unlock --helper --config /etc/web-unlock/web-unlock.conf
+RuntimeDirectory=web-unlock
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=no
+ProtectHome=no
+PrivateTmp=no
+PrivateDevices=no
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_IPC_LOCK
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero r
+DeviceAllow=/dev/full rw
+DeviceAllow=/dev/random r
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/mapper/control rw
+DeviceAllow=block-device-mapper rwm
+DeviceAllow=/dev/loop-control rw
+DeviceAllow=block-loop rwm
+
+[Install]
+WantedBy=web-unlock.service

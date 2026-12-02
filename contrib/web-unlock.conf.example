@@ -1,0 +1,42 @@
+# Example configuration. Copy to /etc/web-unlock/web-unlock.conf and
+# replace every CHANGE_ME. Mode 0640, owner root. Do not put the
+# passphrase in this file, in the command line, or in an environment
+# variable. Documentation addresses are from TEST-NET (RFC 5737 / 3849);
+# they are not a real host.
+
+[web-unlock]
+bind = 192.0.2.10
+port = 8443
+tls_cert = /etc/web-unlock/tls/cert.pem
+tls_key = /etc/web-unlock/tls/key.pem
+tls_san_dns = unlock.example
+tls_san_ip = 192.0.2.10
+allow_host = unlock.example
+allow_cidr = 192.0.2.0/24
+watch_device = /dev/mapper/CHANGE_ME
+watch_mount = /var/lib/CHANGE_ME
+mapper_name = CHANGE_ME
+poll_interval = 2
+mark_interval = 60
+ttl_seconds = 43200
+max_failures = 10
+lockout_seconds = 900
+backoff_after = 3
+backoff_initial = 2
+backoff_factor = 2
+backoff_cap = 300
+unlock_timeout = 120
+confirm_seconds = 5
+connection_timeout = 10
+max_connections = 8
+max_body = 4096
+state_dir = /run/web-unlock
+fingerprint_file = /run/web-unlock/cert.fingerprint
+textfile =
+helper_socket = /run/web-unlock/helper.sock
+helper_uid = 0
+label = Disk passphrase
+success = Unlocked. This prompt will close.
+allow_unspecified_bind = false
+strip_newline = false
+unlock_command = /usr/local/sbin/luks-open-and-mount /srv/CHANGE_ME.luks CHANGE_ME /var/lib/CHANGE_ME
