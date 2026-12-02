@@ -20,11 +20,11 @@ if ! stty -echo 2>/dev/null; then
   echo "unlock-ssh: the passphrase prompt needs a terminal" >&2
   exit 1
 fi
-trap 'stty echo 2>/dev/null || true' EXIT INT TERM
+trap 'stty echo 2>/dev/null || true' EXIT HUP INT TERM
 printf 'Passphrase: ' >&2
 IFS= read -r p || exit 1
 stty echo
-trap - EXIT INT TERM
+trap - EXIT HUP INT TERM
 printf '\n' >&2
 # Same script as the web helper. An omitted unit uses the script default
 # (warpgate.service, or $DEPENDENT_UNIT). read -r drops the Enter key,

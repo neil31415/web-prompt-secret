@@ -9,10 +9,12 @@
 # does not fix it; confirmed on Debian 13). They stay off:
 #   ProtectSystem, ProtectHome, PrivateTmp, PrivateDevices,
 #   ProtectKernelModules, ProtectKernelTunables, ProtectKernelLogs,
+#   ProtectControlGroups,
 #   ReadWritePaths, BindPaths, InaccessiblePaths, TemporaryFileSystem,
 #   RootDirectory.
-# ProtectControlGroups, ProtectClock, and ProtectHostname were left on in
-# the scratch bisect that made the mount visible, so they stay on.
+# ProtectControlGroups was never set. It must stay off: turning it on
+# also creates a private mount namespace and hides the LUKS mount.
+# ProtectClock and ProtectHostname do not, and stay on.
 # PrivateDevices= is off so cryptsetup can see the real device nodes.
 # SystemCallFilter adds @mount because @system-service on systemd 255 does
 # not include mount or umount2. CAP_IPC_LOCK is added so cryptsetup can
@@ -57,6 +59,7 @@ PrivateDevices=no
 ProtectKernelModules=no
 ProtectKernelTunables=no
 ProtectKernelLogs=no
+ProtectControlGroups=no
 ProtectClock=yes
 ProtectHostname=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK

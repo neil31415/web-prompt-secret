@@ -52,7 +52,7 @@ install -m 0644 contrib/web-unlock.service /etc/systemd/system/web-unlock.servic
 # edit the mapper name in ExecCondition= and in the dependent units
 ```
 
-The listener is the system user `web-unlock`, not root. Mint the certificate as root with the same config the unit will use. `--mint-cert` does not listen, so `helper_user` being set does not refuse the run. It creates `/etc/web-unlock/tls` as `root:web-unlock` mode `0750` and the key and certificate as `root:web-unlock` mode `0440` (group can read and traverse; nobody else can). A plain root run with both files missing does the same mint and then exits, instead of trying to listen as root.
+The listener is the system user `web-unlock`, not root. Mint the certificate as root with the same config the unit will use. `--mint-cert` does not listen, so `helper_user` being set does not refuse the run. It creates the dedicated directory `/etc/web-unlock/tls` as `root:web-unlock` mode `0750` and the key and certificate as `root:web-unlock` mode `0440` (group can read and traverse; nobody else can). It never chmods or chowns the parent directory, or a shared directory such as `/etc`, `/etc/ssl`, or `/etc/ssl/private`. If `tls_cert` or `tls_key` is placed in a directory that already holds other files, or in one of those shared directories, that directory is left unchanged and must already be traversable by `web-unlock`; only the cert and key file modes are set. A plain root run with both files missing does the same mint and then exits, instead of trying to listen as root. If the pair is already present, `--mint-cert` does not regenerate it.
 
 ```sh
 web-unlock --mint-cert --config /etc/web-unlock/web-unlock.conf
@@ -73,7 +73,7 @@ Both `watch_device` and `watch_mount` are required. The process treats the volum
 
 `allow_cidr` is required. An empty list denies every source. `allow_any_source = true` is the explicit opt-in to every address, and it should not be used on a non-loopback bind. The config file must be a regular file owned by root or the user running the process, not a symlink, not group-writable, and not world-accessible (0640 root:web-unlock).
 
-`strip_newline` defaults to false. Bytes are passed through unchanged. The bundled open script uses `cryptsetup open --key-file=-`, which does not strip a newline. Format the container the same way, and do not put a newline in the passphrase unless it was part of the passphrase at `luksFormat` time. The HTML field does not add one. `unlock-ssh` uses `read -rs` and `printf '%s'`, so the Enter key is not part of the passphrase.
+`strip_newline` defaults to false. Bytes are passed through unchanged. The bundled open script uses `cryptsetup open --key-file=-`, which does not strip a newline. Format the container the same way, and do not put a newline in the passphrase unless it was part of the passphrase at `luksFormat` time. The HTML field does not add one. `unlock-ssh` uses `stty -echo` and `read -r` (POSIX; Debian `/bin/sh` is dash) and `printf '%s'`, so the Enter key is not part of the passphrase.
 
 The process refuses to start if an environment variable whose name contains `PASSPHRASE`, `LUKS_KEY`, or `LUKS_PASS` is set. The unlock command is given a fresh environment (`PATH`, `LANG`, `LC_ALL` only). Its stdout and stderr are discarded so a command that echoes its input cannot write the passphrase into the journal.
 

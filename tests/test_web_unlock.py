@@ -310,8 +310,10 @@ class PolicyTests(unittest.TestCase):
             'ProtectKernelModules',
             'ProtectKernelTunables',
             'ProtectKernelLogs',
+            'ProtectControlGroups',
         ):
             self.assertIn('%s=no' % key, helper_active)
+            self.assertNotIn('%s=yes' % key, helper_active)
         for forbidden in (
             'ReadWritePaths=',
             'BindPaths=',
@@ -570,6 +572,7 @@ class PolicyTests(unittest.TestCase):
         os.chmod(tls, 0o700)
         os.chmod(cert, 0o600)
         os.chmod(key, 0o600)
+        parent_mode = stat.S_IMODE(os.stat(directory).st_mode)
         name = pwd.getpwuid(os.getuid()).pw_name
         settings = web_unlock.Settings(
             tls_cert=cert,
@@ -584,6 +587,233 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(cert).st_mode), 0o440)
         self.assertTrue(os.access(key, os.R_OK))
         self.assertTrue(os.access(tls, os.X_OK))
+        self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), parent_mode)
+
+    def test_publish_leaves_shared_directory_and_parent_alone(self):
+        import pwd
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        parent = os.path.join(base, 'parent')
+        shared = os.path.join(parent, 'shared')
+        os.makedirs(shared)
+        os.chmod(parent, 0o701)
+        os.chmod(shared, 0o755)
+        with open(os.path.join(shared, 'other.txt'), 'w', encoding='utf-8') as handle:
+            handle.write('keep\n')
+        cert = os.path.join(shared, 'cert.pem')
+        key = os.path.join(shared, 'key.pem')
+        with open(cert, 'w', encoding='utf-8') as handle:
+            handle.write('c\n')
+        with open(key, 'w', encoding='utf-8') as handle:
+            handle.write('k\n')
+        parent_mode = stat.S_IMODE(os.stat(parent).st_mode)
+        shared_mode = stat.S_IMODE(os.stat(shared).st_mode)
+        parent_uid = os.stat(parent).st_uid
+        shared_uid = os.stat(shared).st_uid
+        calls = []
+        real_chmod = os.chmod
+        real_chown = os.chown
+        original_euid = web_unlock.os.geteuid
+
+        def wrap_chmod(path, mode):
+            calls.append(('chmod', os.path.abspath(path)))
+            return real_chmod(path, mode)
+
+        def wrap_chown(path, uid, gid):
+            calls.append(('chown', os.path.abspath(path)))
+            return None
+
+        os.chmod = wrap_chmod
+        os.chown = wrap_chown
+        web_unlock.os.geteuid = lambda: 0
+        name = pwd.getpwuid(os.getuid()).pw_name
+        try:
+            settings = web_unlock.Settings(tls_cert=cert, tls_key=key, helper_user=name)
+            web_unlock.resolve_helper_identity(settings)
+            web_unlock.publish_tls_access(settings)
+        finally:
+            os.chmod = real_chmod
+            os.chown = real_chown
+            web_unlock.os.geteuid = original_euid
+        untouched = {os.path.abspath(parent), os.path.abspath(shared)}
+        self.assertFalse(untouched & {path for _kind, path in calls})
+        self.assertEqual(stat.S_IMODE(os.stat(parent).st_mode), parent_mode)
+        self.assertEqual(stat.S_IMODE(os.stat(shared).st_mode), shared_mode)
+        self.assertEqual(os.stat(parent).st_uid, parent_uid)
+        self.assertEqual(os.stat(shared).st_uid, shared_uid)
+        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o440)
+        self.assertEqual(stat.S_IMODE(os.stat(cert).st_mode), 0o440)
+
+    def test_publish_does_not_chmod_etc_or_etc_ssl(self):
+        calls = []
+        real_chmod = os.chmod
+        real_chown = os.chown
+        real_makedirs = os.makedirs
+
+        def track_chmod(path, mode):
+            calls.append(('chmod', os.path.abspath(path)))
+            if os.path.abspath(path).startswith('/etc'):
+                return None
+            return real_chmod(path, mode)
+
+        def track_chown(path, uid, gid):
+            calls.append(('chown', os.path.abspath(path)))
+            if os.path.abspath(path).startswith('/etc'):
+                return None
+            return real_chown(path, uid, gid)
+
+        def track_makedirs(path, mode=0o777, exist_ok=False):
+            calls.append(('makedirs', os.path.abspath(path)))
+            if os.path.abspath(path).startswith('/etc'):
+                return None
+            return real_makedirs(path, mode, exist_ok=exist_ok)
+
+        os.chmod = track_chmod
+        os.chown = track_chown
+        os.makedirs = track_makedirs
+        original_euid = web_unlock.os.geteuid
+        web_unlock.os.geteuid = lambda: 0
+        forbidden = {
+            '/etc', '/etc/ssl', '/etc/ssl/private', '/etc/ssl/certs',
+        }
+        captured = io.StringIO()
+        original_stderr = sys.stderr
+        sys.stderr = captured
+        try:
+            for cert in ('/etc/web-unlock-cert.pem', '/etc/ssl/private/x.pem'):
+                calls[:] = []
+                settings = web_unlock.Settings(
+                    tls_cert=cert,
+                    tls_key=cert + '.key',
+                    helper_gid=os.getgid(),
+                )
+                web_unlock.publish_tls_access(settings)
+                for _kind, path in calls:
+                    self.assertNotIn(path, forbidden)
+        finally:
+            sys.stderr = original_stderr
+            os.chmod = real_chmod
+            os.chown = real_chown
+            os.makedirs = real_makedirs
+            web_unlock.os.geteuid = original_euid
+        message = captured.getvalue()
+        self.assertIn('leaving permissions of /etc unchanged', message)
+        self.assertIn('leaving permissions of /etc/ssl/private unchanged', message)
+
+    def test_textfile_default_and_explicit_empty(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, 'web-unlock.conf')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '[web-unlock]\nbind = 127.0.0.1\n'
+                'watch_device = /dev/mapper/example\n'
+                'watch_mount = /var/lib/example\n'
+                'unlock_command = /bin/true\n'
+            )
+        os.chmod(path, 0o640)
+        settings = web_unlock.load_settings(['--config', path])
+        self.assertEqual(settings.textfile, '/run/web-unlock/web_unlock.prom')
+        with open(path, 'a', encoding='utf-8') as handle:
+            handle.write('textfile =\n')
+        settings = web_unlock.load_settings(['--config', path])
+        self.assertEqual(settings.textfile, '')
+
+    def test_root_auto_mint_branch(self):
+        settings = web_unlock.Settings(
+            helper_user='web-unlock',
+            tls_cert='/tmp/wps-missing-cert.pem',
+            tls_key='/tmp/wps-missing-key.pem',
+            helper=False,
+            mint_cert=False,
+        )
+        self.assertTrue(web_unlock.should_auto_mint(settings, 0, False, False))
+        self.assertFalse(web_unlock.should_auto_mint(settings, 0, True, True))
+        self.assertFalse(web_unlock.should_auto_mint(settings, os.getuid() or 1, False, False))
+        ran = []
+        originals = (
+            web_unlock.load_settings,
+            web_unlock.run_mint,
+            web_unlock.os.geteuid,
+            web_unlock.os.path.exists,
+        )
+
+        def fake_exists(path):
+            if path in (settings.tls_cert, settings.tls_key):
+                return False
+            return originals[3](path)
+
+        web_unlock.load_settings = lambda _argv: settings
+        web_unlock.run_mint = lambda candidate: ran.append(candidate) or 0
+        web_unlock.os.geteuid = lambda: 0
+        web_unlock.os.path.exists = fake_exists
+        try:
+            code = web_unlock.main(['--bind', '127.0.0.1'])
+        finally:
+            (
+                web_unlock.load_settings,
+                web_unlock.run_mint,
+                web_unlock.os.geteuid,
+                web_unlock.os.path.exists,
+            ) = originals
+        self.assertEqual(code, 0)
+        self.assertEqual(ran, [settings])
+
+    def test_mint_existing_pair_is_not_regenerated(self):
+        import pwd
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        tls = os.path.join(directory, 'tls')
+        os.makedirs(tls, 0o700)
+        cert = os.path.join(tls, 'cert.pem')
+        key = os.path.join(tls, 'key.pem')
+        name = pwd.getpwuid(os.getuid()).pw_name
+        settings = web_unlock.Settings(
+            bind='127.0.0.1',
+            tls_cert=cert,
+            tls_key=key,
+            tls_san_dns=('unlock.test',),
+            tls_san_ip=('127.0.0.1',),
+            watch_device='/dev/mapper/example',
+            watch_mount='/var/lib/example',
+            allow_any_source=True,
+            command=('/bin/true',),
+            helper_user=name,
+            state_dir=os.path.join(directory, 'state'),
+            textfile='',
+            mint_cert=True,
+        )
+        captured = io.StringIO()
+        original = sys.stderr
+        sys.stderr = captured
+        try:
+            first = web_unlock.run_mint(settings)
+            written = captured.getvalue()
+            captured.seek(0)
+            captured.truncate(0)
+            with open(cert, 'rb') as handle:
+                before = handle.read()
+            second = web_unlock.run_mint(settings)
+            again = captured.getvalue()
+        finally:
+            sys.stderr = original
+        self.assertEqual(first, 0)
+        self.assertIn('certificate written', written)
+        self.assertNotIn('already exists', written)
+        self.assertEqual(second, 0)
+        self.assertIn('already exists and was not regenerated', again)
+        self.assertNotIn('certificate written', again)
+        with open(cert, 'rb') as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_unlock_ssh_disables_echo(self):
+        text = open(os.path.join(ROOT, 'contrib/unlock-ssh'), encoding='utf-8').read()
+        active = '\n'.join(
+            line for line in text.splitlines() if not line.strip().startswith('#')
+        )
+        self.assertIn('stty -echo', active)
+        self.assertIn('EXIT HUP INT TERM', active)
+        self.assertNotIn('read -rs', active)
 
 
 class CertificateTests(unittest.TestCase):

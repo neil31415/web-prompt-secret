@@ -1503,40 +1503,101 @@ def _textfile_setting(args, cfg):
     return '/run/web-unlock/web_unlock.prom'
 
 
-def publish_tls_access(settings):
-    """Make the cert tree traversable and readable by the listener group.
+# Directories this tool must never chmod or chown. A cert placed in one
+# of these only has its own file mode adjusted.
+SHARED_DIRECTORIES = frozenset({
+    '/',
+    '/etc',
+    '/etc/ssl',
+    '/etc/ssl/certs',
+    '/etc/ssl/private',
+    '/usr',
+    '/usr/local',
+    '/usr/local/share',
+    '/var',
+    '/run',
+    '/opt',
+    '/home',
+    '/root',
+    '/tmp',  # nosec B108
+    '/var/tmp',  # nosec B108
+})
 
-    Directory mode 0750 and key/cert mode 0440, owned by root and the
-    helper user's group when we are root. 0700 on the tls directory
-    blocks the listener even when the key itself is group-readable.
+
+def directory_is_dedicated(directory, allowed_names):
+    """True only for a tls directory this tool may create or owns.
+
+    A shared system directory, or any pre-existing directory that holds
+    something other than the cert and key, is not dedicated. The parent
+    of the directory is never considered.
+    """
+    directory = os.path.abspath(directory)
+    if directory in SHARED_DIRECTORIES:
+        return False
+    if not os.path.isdir(directory):
+        return True
+    try:
+        names = set(os.listdir(directory))
+    except OSError:
+        return False
+    return not (names - set(allowed_names))
+
+
+def publish_tls_access(settings):
+    """Make a dedicated tls directory readable by the listener group.
+
+    Only that directory is chmod'd or chown'd, and only when it is
+    dedicated (the default ``/etc/web-unlock/tls``, a directory this
+    call creates, or one that contains nothing but the cert and key).
+    A shared or pre-existing directory, including its parent, is left
+    alone. The cert and key files themselves are still set to 0440
+    (or 0600 when no listener group is configured). The parent must
+    already be traversable by the listener; this function will not
+    change it.
     """
     gid = settings.helper_gid
-    directories = []
-    for directory in (os.path.dirname(settings.tls_cert), os.path.dirname(settings.tls_key)):
-        if directory and directory not in directories:
-            directories.append(directory)
-    for directory in list(directories):
-        parent = os.path.dirname(os.path.abspath(directory))
-        if parent in ('/', '/etc', '/usr', '/run', '/var'):
-            continue
-        if parent not in directories:
-            directories.append(parent)
     group_layout = gid >= 0
-    for directory in directories:
-        os.makedirs(directory, exist_ok=True)
-        if os.geteuid() == 0 and group_layout:
-            os.chown(directory, 0, gid)
-        os.chmod(directory, 0o750 if group_layout else 0o700)
+    file_mode = 0o440 if group_layout else 0o600
+    dir_mode = 0o750 if group_layout else 0o700
+    by_dir = {}
     for path in (settings.tls_cert, settings.tls_key):
+        directory = os.path.abspath(os.path.dirname(path) or '.')
+        by_dir.setdefault(directory, []).append(os.path.basename(path))
+    for directory, names in by_dir.items():
+        if directory_is_dedicated(directory, names):
+            if not os.path.isdir(directory):
+                os.makedirs(directory, dir_mode)
+            if os.geteuid() == 0 and group_layout:
+                os.chown(directory, 0, gid)
+            os.chmod(directory, dir_mode)
+        else:
+            sys.stderr.write(
+                'web-unlock: leaving permissions of %s unchanged; '
+                'it is shared or already holds other files. '
+                'It must already be traversable by the listener group.\n' % directory
+            )
+    for path in (settings.tls_cert, settings.tls_key):
+        if not os.path.exists(path):
+            continue
         if os.geteuid() == 0 and group_layout:
             os.chown(path, 0, gid)
-        os.chmod(path, 0o440 if group_layout else 0o600)
+        os.chmod(path, file_mode)
+
+
+def should_auto_mint(settings, euid, cert_exists, key_exists):
+    """Root, with a listener user configured, and no certificate pair yet."""
+    if euid != 0 or not settings.helper_user:
+        return False
+    if settings.helper or settings.mint_cert:
+        return False
+    return not (cert_exists and key_exists)
 
 
 def run_mint(settings):
     """Write the certificate and exit. Allowed as root; does not listen."""
     configure_logging()
     validate(settings, helper=False, mint=True)
+    already = os.path.exists(settings.tls_cert) and os.path.exists(settings.tls_key)
     _context, colon, spki_b64, _info = load_certificate(settings)
     publish_tls_access(settings)
     try:
@@ -1545,10 +1606,17 @@ def run_mint(settings):
         sys.stdout.write('WEBUNLOCK cert_sha256=%s\n' % colon)
         sys.stdout.write('WEBUNLOCK spki_sha256_b64=%s\n' % spki_b64)
     who = settings.helper_user or 'the service user'
-    sys.stderr.write(
-        'web-unlock: certificate written for %s (tls directory 0750, key 0440). '
-        'Start the listener as that user, not as root.\n' % who
-    )
+    if already:
+        sys.stderr.write(
+            'web-unlock: certificate already exists and was not regenerated. '
+            'Start the listener as %s, not as root.\n' % who
+        )
+    else:
+        sys.stderr.write(
+            'web-unlock: certificate written for %s. '
+            'A dedicated tls directory is mode 0750 and the key mode 0440. '
+            'Start the listener as that user, not as root.\n' % who
+        )
     return 0
 
 
@@ -2298,10 +2366,12 @@ def main(argv=None):
             return run_mint(settings)
         if settings.helper:
             return run_helper(settings, stop_event=stop)
-        missing = not (
-            os.path.exists(settings.tls_cert) and os.path.exists(settings.tls_key)
-        )
-        if os.geteuid() == 0 and settings.helper_user and missing:
+        if should_auto_mint(
+            settings,
+            os.geteuid(),
+            os.path.exists(settings.tls_cert),
+            os.path.exists(settings.tls_key),
+        ):
             return run_mint(settings)
         return run_listener(settings, stop_event=stop)
     except ConfigError as exc:
