@@ -299,6 +299,28 @@ class PolicyTests(unittest.TestCase):
         active = '\n'.join(line for line in listener.splitlines() if line and not line.lstrip().startswith('#'))
         self.assertNotIn('Before=sshd', active)
         self.assertNotIn('Before=multi-user.target', active)
+        helper_active = '\n'.join(
+            line for line in helper.splitlines() if line and not line.lstrip().startswith('#')
+        )
+        for key in (
+            'ProtectSystem',
+            'ProtectHome',
+            'PrivateTmp',
+            'PrivateDevices',
+            'ProtectKernelModules',
+            'ProtectKernelTunables',
+            'ProtectKernelLogs',
+        ):
+            self.assertIn('%s=no' % key, helper_active)
+        for forbidden in (
+            'ReadWritePaths=',
+            'BindPaths=',
+            'InaccessiblePaths=',
+            'TemporaryFileSystem=',
+            'RootDirectory=',
+            'MountFlags=',
+        ):
+            self.assertNotIn(forbidden, helper_active)
         self.assertIn('ProtectSystem=no', helper)
         self.assertIn('private mount namespace', helper)
         self.assertIn('NoNewPrivileges=yes', helper)
@@ -470,6 +492,99 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn('Unknown key', drop.stderr)
         self.assertNotIn('lacks path setting', drop.stderr)
 
+    def test_shipped_sh_scripts_are_posix(self):
+        dash = shutil.which('dash')
+        self.assertIsNotNone(dash, 'dash is required to catch bash-only read -rs')
+        scripts = []
+        contrib = os.path.join(ROOT, 'contrib')
+        for name in sorted(os.listdir(contrib)):
+            path = os.path.join(contrib, name)
+            if not os.path.isfile(path):
+                continue
+            with open(path, 'rb') as handle:
+                first = handle.readline()
+            if first.startswith(b'#!') and first.strip() in (b'#!/bin/sh', b'#!/usr/bin/env sh'):
+                scripts.append(path)
+        self.assertGreaterEqual(len(scripts), 4)
+        for path in scripts:
+            proc = subprocess.run([dash, '-n', path], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, '%s: %s' % (path, proc.stderr))
+        check = shutil.which('checkbashisms')
+        if check is not None:
+            proc = subprocess.run([check] + scripts, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_unlock_ssh_runs_under_dash(self):
+        dash = shutil.which('dash')
+        self.assertIsNotNone(dash)
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        opener = os.path.join(directory, 'opener')
+        args_path = os.path.join(directory, 'args')
+        stdin_path = os.path.join(directory, 'stdin')
+        with open(opener, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$@" > "$ARGS"\n'
+                'cat > "$STDIN"\n'
+            )
+        os.chmod(opener, 0o755)
+        import pty
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        env = os.environ.copy()
+        env['LUKS_OPEN_AND_MOUNT'] = opener
+        env['ARGS'] = args_path
+        env['STDIN'] = stdin_path
+        proc = subprocess.Popen(
+            [dash, os.path.join(ROOT, 'contrib/unlock-ssh'),
+             'cont', 'map', '/mnt', 'app.service'],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        os.close(slave)
+        os.write(master, b'phrase-no-newline\n')
+        stderr = proc.communicate(timeout=5)[1]
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(
+            open(args_path, encoding='utf-8').read().splitlines(),
+            ['cont', 'map', '/mnt', 'app.service'],
+        )
+        self.assertEqual(open(stdin_path, 'rb').read(), b'phrase-no-newline')
+        self.assertNotIn(b'Illegal option', stderr)
+
+    def test_mint_cert_directory_is_group_traversable(self):
+        import pwd
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        tls = os.path.join(directory, 'tls')
+        os.makedirs(tls, 0o700)
+        cert = os.path.join(tls, 'cert.pem')
+        key = os.path.join(tls, 'key.pem')
+        with open(cert, 'w', encoding='utf-8') as handle:
+            handle.write('cert\n')
+        with open(key, 'w', encoding='utf-8') as handle:
+            handle.write('key\n')
+        os.chmod(tls, 0o700)
+        os.chmod(cert, 0o600)
+        os.chmod(key, 0o600)
+        name = pwd.getpwuid(os.getuid()).pw_name
+        settings = web_unlock.Settings(
+            tls_cert=cert,
+            tls_key=key,
+            helper_user=name,
+            state_dir=os.path.join(directory, 'state'),
+        )
+        web_unlock.resolve_helper_identity(settings)
+        web_unlock.publish_tls_access(settings)
+        self.assertEqual(stat.S_IMODE(os.stat(tls).st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o440)
+        self.assertEqual(stat.S_IMODE(os.stat(cert).st_mode), 0o440)
+        self.assertTrue(os.access(key, os.R_OK))
+        self.assertTrue(os.access(tls, os.X_OK))
+
 
 class CertificateTests(unittest.TestCase):
     def test_generation_san_fingerprint_and_permissions(self):
@@ -618,6 +733,7 @@ class ServerTests(unittest.TestCase):
             watch_mount='/',
             mounted_fn=lambda _path: True,
             allow_any_source=True,
+            textfile='',
             state_dir=os.path.join(directory, 'state'),
             poll_interval=0.05,
             mark_interval=3600,
@@ -1399,6 +1515,7 @@ class ServerTests(unittest.TestCase):
                     'watch_device = %s' % device,
                     'watch_mount = /',
                     'allow_any_source = true',
+                    'textfile =',
                     'state_dir = %s' % state,
                     'poll_interval = 0.1',
                     'mark_interval = 3600',
@@ -1476,7 +1593,7 @@ class ServerTests(unittest.TestCase):
                 '[web-unlock]\nbind = 127.0.0.1\nport = 0\n'
                 'tls_cert = %s\ntls_key = %s\n'
                 'watch_device = %s\nwatch_mount = /\n'
-                'allow_any_source = true\nstate_dir = %s\n'
+                'allow_any_source = true\ntextfile =\nstate_dir = %s\n'
                 'unlock_command = /bin/true\n'
                 % (cert, key, os.path.join(directory, 'missing'), os.path.join(directory, 'state'))
             )

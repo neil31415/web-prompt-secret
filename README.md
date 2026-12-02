@@ -52,14 +52,13 @@ install -m 0644 contrib/web-unlock.service /etc/systemd/system/web-unlock.servic
 # edit the mapper name in ExecCondition= and in the dependent units
 ```
 
-The listener is the system user `web-unlock`, not root. After the certificate is created, the key and cert must be readable by that group and by nobody else:
+The listener is the system user `web-unlock`, not root. Mint the certificate as root with the same config the unit will use. `--mint-cert` does not listen, so `helper_user` being set does not refuse the run. It creates `/etc/web-unlock/tls` as `root:web-unlock` mode `0750` and the key and certificate as `root:web-unlock` mode `0440` (group can read and traverse; nobody else can). A plain root run with both files missing does the same mint and then exits, instead of trying to listen as root.
 
 ```sh
-chgrp web-unlock /etc/web-unlock/tls/cert.pem /etc/web-unlock/tls/key.pem
-chmod 0440 /etc/web-unlock/tls/cert.pem /etc/web-unlock/tls/key.pem
+web-unlock --mint-cert --config /etc/web-unlock/web-unlock.conf
 ```
 
-Mint the certificate as root before enabling the units (the listener is not root, and `/etc/web-unlock` is read-only inside the unit, so the unit will not create the files). If both files are missing, a root run of `web-unlock` creates them mode `0600`. If only one of the two exists, it refuses to start rather than overwrite the other. Then `chgrp` and `chmod 0440` as above. To rotate, delete both and mint again. The new fingerprint has to be distributed out of band. The validity is 397 days; an expired certificate is not served and is not regenerated automatically.
+If only one of the two files exists, mint refuses to overwrite it. To rotate, delete both and mint again. The new fingerprint has to be distributed out of band. The validity is 397 days; an expired certificate is not served and is not regenerated automatically. The listener unit has `/etc/web-unlock` read-only, so it never mints.
 
 ## Configuration
 
@@ -130,7 +129,7 @@ unset p
 Two units, on purpose. `ProtectSystem=strict`, `ProtectHome=`, and `PrivateTmp=` each give the process a private mount namespace. A filesystem mounted inside that namespace is not visible to the rest of the machine and disappears when the process exits. The network-facing parser therefore does not mount anything.
 
 - `web-unlock.service` runs as `User=web-unlock` (a system user, not `DynamicUser`, so the helper can resolve the name). It keeps `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `MemoryDenyWriteExecute`, `LimitCORE=0`, `SystemCallFilter=@system-service`, and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`. Its capability set is only `CAP_NET_BIND_SERVICE` (needed for ports below 1024). `DevicePolicy=closed` allows `/dev/null` and `/dev/urandom` only. The host `/dev` stays mounted, so `lstat` of `/dev/mapper/NAME` works without a `DeviceAllow=` for that node; `open` of the block device is denied. That has not been executed under systemd here; confirm it on the scratch VM. `RuntimeDirectory=web-unlock` with `RuntimeDirectoryPreserve=yes` keeps the state file and the fingerprint across a listener restart. It does not run `cryptsetup`.
-- `web-unlock-helper.service` accepts one connection at a time on `/run/web-unlock-helper/helper.sock` (directory `0750`, socket `0660` `root:web-unlock`) and accepts only the `web-unlock` uid (`SO_PEERCRED`). It has no `AF_INET`. Its runtime directory is `web-unlock-helper`, not the listener's, so a listener stop does not unlink the socket. `StopWhenUnneeded=yes` stops it when the listener is gone (unlocked, or skipped because the mapper already exists). `ProtectSystem`, `ProtectHome`, and `PrivateTmp` are **off** so the mount is in the host namespace; that is the required relaxation, and the unit file says so. `SystemCallFilter` is `@system-service @mount` because systemd 255's `@system-service` does not include `mount` / `umount2`. `CAP_IPC_LOCK` is added so `cryptsetup` can `mlock` the passphrase. `DevicePolicy=closed` allows `/dev/null`, `/dev/urandom`, `/dev/mapper/control`, device-mapper block nodes, and loop devices. A container that is a partition also needs a `DeviceAllow=` for that partition.
+- `web-unlock-helper.service` accepts one connection at a time on `/run/web-unlock-helper/helper.sock` (directory `0750`, socket `0660` `root:web-unlock`) and accepts only the `web-unlock` uid (`SO_PEERCRED`). It has no `AF_INET`. Its runtime directory is `web-unlock-helper`, not the listener's, so a listener stop does not unlink the socket. `StopWhenUnneeded=yes` stops it when the listener is gone (unlocked, or skipped because the mapper already exists). `ProtectSystem`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectKernelModules`, `ProtectKernelTunables`, and `ProtectKernelLogs` are **off**. Each of those puts the helper in a private mount namespace, and a filesystem mounted there never shows up on the host (`MountFlags=shared` does not fix it). There is no `ReadWritePaths=` or `BindPaths=` on the helper for the same reason. `SystemCallFilter` is `@system-service @mount` because systemd 255's `@system-service` does not include `mount` / `umount2`. `CAP_IPC_LOCK` is added so `cryptsetup` can `mlock` the passphrase. `DevicePolicy=closed` allows `/dev/null`, `/dev/urandom`, `/dev/mapper/control`, device-mapper block nodes, and loop devices. A container that is a partition also needs a `DeviceAllow=` for that partition.
 
 `ExecCondition=/usr/bin/test ! -e /dev/mapper/CHANGE_ME` skips the listener when the device is already there, so a successful exit does not restart into another prompt. `Restart=on-failure` re-arms the listener after a crash or after the optional TTL (default 12 hours, exit status 2). The helper socket survives that restart. Do not order the listener before `sshd` or before `multi-user.target`.
 
@@ -157,7 +156,7 @@ WEBUNLOCK state=exited reason=ttl host=HOSTNAME mapper=NAME
 WEBUNLOCK state=error reason=TOKEN
 ```
 
-`reason=` is a fixed token (`tls_expired`, `bind_not_ready`, `command_timeout`, ...). It is never request bytes. `/run/web-unlock/state` contains `waiting` or `unlocked`. If `textfile` is set, a node_exporter textfile is written with `web_unlock_waiting{mapper="NAME"}` and `web_unlock_failed_attempts_total`.
+`reason=` is a fixed token (`tls_expired`, `bind_not_ready`, `command_timeout`, ...). It is never request bytes. `/run/web-unlock/state` contains `waiting` or `unlocked`. The metrics file defaults to `/run/web-unlock/web_unlock.prom`, which the listener's `RuntimeDirectory=` creates and which that user can write. It contains `web_unlock_waiting{mapper="NAME"}` and `web_unlock_failed_attempts_total`. Set `textfile` empty to disable it. Do not point it at a node_exporter directory the listener cannot write.
 
 An external probe that only checks TCP, the certificate fingerprint, SSH, and the application port is described in the review's monitoring section. This repository does not contact any host.
 

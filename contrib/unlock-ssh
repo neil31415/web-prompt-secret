@@ -1,5 +1,6 @@
 #!/bin/sh
-# SSH fallback. The passphrase is read from the terminal without echo and
+# SSH fallback. POSIX sh: Debian /bin/sh is dash, which rejects bash's
+# `read -rs`. The passphrase is read from the terminal without echo and
 # without a trailing newline, then passed on stdin. It is not a command
 # argument and it is not exported.
 set -eu
@@ -15,11 +16,19 @@ if [ ! -x "$OPENER" ]; then
   exit 1
 fi
 
+if ! stty -echo 2>/dev/null; then
+  echo "unlock-ssh: the passphrase prompt needs a terminal" >&2
+  exit 1
+fi
+trap 'stty echo 2>/dev/null || true' EXIT INT TERM
 printf 'Passphrase: ' >&2
-IFS= read -rs p || exit 1
+IFS= read -r p || exit 1
+stty echo
+trap - EXIT INT TERM
 printf '\n' >&2
 # Same script as the web helper. An omitted unit uses the script default
-# (warpgate.service, or $DEPENDENT_UNIT).
+# (warpgate.service, or $DEPENDENT_UNIT). read -r drops the Enter key,
+# and printf %s does not add a newline, matching cryptsetup --key-file=-.
 printf '%s' "$p" | "$OPENER" "$1" "$2" "$3" "${4:-}"
 rc=$?
 unset p

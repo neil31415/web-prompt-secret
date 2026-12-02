@@ -1078,12 +1078,13 @@ class Settings:
     max_body: int = MAX_BODY_LIMIT
     state_dir: str = '/run/web-unlock'
     fingerprint_file: str = ''
-    textfile: str = ''
+    textfile: str = '/run/web-unlock/web_unlock.prom'
     helper_socket: str = ''
     helper_user: str = ''
     helper_uid: int = -1
     helper_gid: int = -1
     helper: bool = False
+    mint_cert: bool = False
     label: str = 'Passphrase'
     success_message: str = 'Unlocked. This prompt will close.'
     allow_any_source: bool = False
@@ -1217,7 +1218,7 @@ def assert_listener_not_root(settings, euid):
         )
 
 
-def validate(settings, helper=False):
+def validate(settings, helper=False, mint=False):
     refuse_secret_environment()
     resolve_helper_identity(settings)
     if helper or settings.helper:
@@ -1228,7 +1229,8 @@ def validate(settings, helper=False):
             raise ConfigError('config', 'set helper_user (or an explicit helper_uid) so the peer check is not uid 0')
         command_ok(settings.command)
         return
-    assert_listener_not_root(settings, os.geteuid())
+    if not mint:
+        assert_listener_not_root(settings, os.geteuid())
     check_listen_policy(settings.bind, True, settings.allow_unspecified_bind)
     if not settings.watch_device or not settings.watch_mount:
         raise ConfigError(
@@ -1309,6 +1311,8 @@ def build_parser():
     )
     parser.add_argument('--config', metavar='PATH')
     parser.add_argument('--helper', action='store_true')
+    parser.add_argument('--mint-cert', action='store_true',
+                        help='write the TLS certificate and exit; does not listen')
     parser.add_argument('--bind')
     parser.add_argument('--port', type=int)
     parser.add_argument('--tls-cert')
@@ -1406,11 +1410,12 @@ def load_settings(argv):
         max_body=parse_int(_pick(args.max_body, cfg, 'max_body', MAX_BODY_LIMIT), 'max_body', 32, MAX_BODY_LIMIT),
         state_dir=clean_text('state_dir', str(_pick(args.state_dir, cfg, 'state_dir', '/run/web-unlock')), 4096),
         fingerprint_file=clean_text('fingerprint_file', str(_pick(args.fingerprint_file, cfg, 'fingerprint_file', '') or ''), 4096),
-        textfile=clean_text('textfile', str(_pick(args.textfile, cfg, 'textfile', '') or ''), 4096),
+        textfile=clean_text('textfile', _textfile_setting(args, cfg), 4096),
         helper_socket=clean_text('helper_socket', str(_pick(args.helper_socket, cfg, 'helper_socket', '') or ''), 100),
         helper_user=clean_text('helper_user', str(_pick(args.helper_user, cfg, 'helper_user', '') or ''), 32),
         helper_uid=_optional_uid(args.helper_uid, cfg),
         helper=bool(args.helper),
+        mint_cert=bool(args.mint_cert),
         label=clean_text('label', str(_pick(args.label, cfg, 'label', 'Passphrase')), 80),
         success_message=clean_text('success', str(_pick(args.success, cfg, 'success', 'Unlocked. This prompt will close.')), 200),
         allow_any_source=(
@@ -1484,6 +1489,67 @@ def allowed_origins(settings):
                     continue
                 origins.add('https://' + host_only)
     return origins
+
+
+def _textfile_setting(args, cfg):
+    """Default metrics file lives in the listener runtime directory.
+
+    An explicit empty textfile= in the config disables the file.
+    """
+    if args.textfile is not None:
+        return str(args.textfile)
+    if 'textfile' in cfg:
+        return str(cfg['textfile']).strip()
+    return '/run/web-unlock/web_unlock.prom'
+
+
+def publish_tls_access(settings):
+    """Make the cert tree traversable and readable by the listener group.
+
+    Directory mode 0750 and key/cert mode 0440, owned by root and the
+    helper user's group when we are root. 0700 on the tls directory
+    blocks the listener even when the key itself is group-readable.
+    """
+    gid = settings.helper_gid
+    directories = []
+    for directory in (os.path.dirname(settings.tls_cert), os.path.dirname(settings.tls_key)):
+        if directory and directory not in directories:
+            directories.append(directory)
+    for directory in list(directories):
+        parent = os.path.dirname(os.path.abspath(directory))
+        if parent in ('/', '/etc', '/usr', '/run', '/var'):
+            continue
+        if parent not in directories:
+            directories.append(parent)
+    group_layout = gid >= 0
+    for directory in directories:
+        os.makedirs(directory, exist_ok=True)
+        if os.geteuid() == 0 and group_layout:
+            os.chown(directory, 0, gid)
+        os.chmod(directory, 0o750 if group_layout else 0o700)
+    for path in (settings.tls_cert, settings.tls_key):
+        if os.geteuid() == 0 and group_layout:
+            os.chown(path, 0, gid)
+        os.chmod(path, 0o440 if group_layout else 0o600)
+
+
+def run_mint(settings):
+    """Write the certificate and exit. Allowed as root; does not listen."""
+    configure_logging()
+    validate(settings, helper=False, mint=True)
+    _context, colon, spki_b64, _info = load_certificate(settings)
+    publish_tls_access(settings)
+    try:
+        announce_fingerprint(colon, spki_b64, settings.fingerprint_path())
+    except OSError:
+        sys.stdout.write('WEBUNLOCK cert_sha256=%s\n' % colon)
+        sys.stdout.write('WEBUNLOCK spki_sha256_b64=%s\n' % spki_b64)
+    who = settings.helper_user or 'the service user'
+    sys.stderr.write(
+        'web-unlock: certificate written for %s (tls directory 0750, key 0440). '
+        'Start the listener as that user, not as root.\n' % who
+    )
+    return 0
 
 
 def _optional_uid(cli_value, cfg):
@@ -2228,8 +2294,15 @@ def main(argv=None):
     signal.signal(signal.SIGINT, _stop)
     try:
         settings = load_settings(argv)
+        if settings.mint_cert:
+            return run_mint(settings)
         if settings.helper:
             return run_helper(settings, stop_event=stop)
+        missing = not (
+            os.path.exists(settings.tls_cert) and os.path.exists(settings.tls_key)
+        )
+        if os.geteuid() == 0 and settings.helper_user and missing:
+            return run_mint(settings)
         return run_listener(settings, stop_event=stop)
     except ConfigError as exc:
         log_error_reason(exc.reason)

@@ -32,7 +32,10 @@ max_connections = 8
 max_body = 4096
 state_dir = /run/web-unlock
 fingerprint_file = /run/web-unlock/cert.fingerprint
-textfile =
+# Written inside the listener RuntimeDirectory, which the unit creates
+# and which the web-unlock user can write. Do not point this at
+# /var/lib/node_exporter: that path is missing or read-only for the listener.
+textfile = /run/web-unlock/web_unlock.prom
 helper_socket = /run/web-unlock-helper/helper.sock
 helper_user = web-unlock
 label = Disk passphrase

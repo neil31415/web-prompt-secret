@@ -4,9 +4,15 @@
 # web-unlock user, not root.
 #
 # RELAXATIONS (required for a host-visible mount):
-# ProtectSystem=, ProtectHome=, and PrivateTmp= each put the process in a
-# private mount namespace. A filesystem mounted there is invisible to other
-# services and disappears when this process exits, so those three are off.
+# Any of the following puts the process in a private mount namespace.
+# A filesystem mounted there never appears on the host (MountFlags=shared
+# does not fix it; confirmed on Debian 13). They stay off:
+#   ProtectSystem, ProtectHome, PrivateTmp, PrivateDevices,
+#   ProtectKernelModules, ProtectKernelTunables, ProtectKernelLogs,
+#   ReadWritePaths, BindPaths, InaccessiblePaths, TemporaryFileSystem,
+#   RootDirectory.
+# ProtectControlGroups, ProtectClock, and ProtectHostname were left on in
+# the scratch bisect that made the mount visible, so they stay on.
 # PrivateDevices= is off so cryptsetup can see the real device nodes.
 # SystemCallFilter adds @mount because @system-service on systemd 255 does
 # not include mount or umount2. CAP_IPC_LOCK is added so cryptsetup can
@@ -45,9 +51,12 @@ ProtectSystem=no
 ProtectHome=no
 PrivateTmp=no
 PrivateDevices=no
-ProtectKernelModules=yes
-ProtectKernelTunables=yes
-ProtectKernelLogs=yes
+# These three create a private mount namespace. With them on, the LUKS
+# mount is visible only inside the helper and the listener reports
+# "unlock failed". They must be no.
+ProtectKernelModules=no
+ProtectKernelTunables=no
+ProtectKernelLogs=no
 ProtectClock=yes
 ProtectHostname=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
