@@ -1,0 +1,20 @@
+# Optional manual waiter for an operator shell. It is not how the
+# application is started, and it must not be enabled.
+# Do NOT give it WantedBy=multi-user.target: an infinite oneshot in the
+# boot transaction keeps is-system-running at "starting" while locked.
+#
+# The application is started by luks-open-and-mount
+# (`systemctl start --no-block <unit>`) after the mount succeeds.
+# ConditionPathIsMountPoint= on the application unit skips a boot-time
+# start while the volume is locked.
+
+[Unit]
+Description=Wait until the encrypted volume is mounted (manual only)
+After=web-unlock.service
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+ExecStart=/usr/local/sbin/wait-for-mount /var/lib/CHANGE_ME

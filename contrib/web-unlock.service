@@ -1,0 +1,78 @@
+# Network-facing unlock prompt. It does not run cryptsetup.
+# Install with web-unlock-helper.service. The helper has its own runtime
+# directory so stopping this unit cannot delete helper.sock.
+#
+# Replace CHANGE_ME with the mapper name. It must match watch_device.
+# SSH must come up while the volume is still locked. Do not order this
+# unit ahead of sshd, and do not order it ahead of multi-user.target.
+#
+# Create the user once (see contrib/web-unlock.sysusers):
+#   systemd-sysusers contrib/web-unlock.sysusers
+# The TLS key must be readable by that group: root:web-unlock mode 0440.
+
+[Unit]
+Description=HTTPS passphrase prompt for an encrypted volume
+After=network-online.target web-unlock-helper.service
+Wants=network-online.target
+Requires=web-unlock-helper.service
+DefaultDependencies=yes
+
+[Service]
+Type=exec
+User=web-unlock
+Group=web-unlock
+# ExecCondition is a [Service] setting. In [Unit] systemd ignores it.
+ExecCondition=/usr/bin/test ! -e /dev/mapper/CHANGE_ME
+ExecStart=/usr/local/sbin/web-unlock --config /etc/web-unlock/web-unlock.conf
+# Preserve state and the fingerprint across a restart (TTL re-arm, crash).
+# The helper socket is NOT in this directory.
+RuntimeDirectory=web-unlock
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=30s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# A private /dev would hide the mapper node. DevicePolicy=closed keeps
+# the host /dev mounted, so lstat of /dev/mapper/NAME still works, and
+# open() of block devices is denied by the devices cgroup. stat does not
+# require a DeviceAllow= entry; open does.
+# Confirm on the scratch VM (T3): the listener can lstat the mapper node
+# and open() of that node fails. Python only needs /dev/null and urandom.
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# The listener does not mount and does not need CAP_SYS_ADMIN.
+# CAP_NET_BIND_SERVICE is only required when the port is below 1024.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# /run/web-unlock-helper is the helper's socket directory. A read-only
+# bind can make connect() return EROFS, so it is listed as writable.
+# The listener should not create files there; the socket is 0660
+# root:web-unlock and the directory is 0750.
+# The leading - on the helper directory ignores the path when it does
+# not exist yet, instead of failing the unit.
+ReadWritePaths=/run/web-unlock -/run/web-unlock-helper
+ReadOnlyPaths=/etc/web-unlock
+
+[Install]
+WantedBy=multi-user.target

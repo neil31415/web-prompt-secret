@@ -1,0 +1,90 @@
+# Privileged unlock helper. No IP network. Reads one passphrase per
+# connection from a group-accessible UNIX socket and runs the configured
+# command with that passphrase on stdin. SO_PEERCRED must be the
+# web-unlock user, not root.
+#
+# RELAXATIONS (required for a host-visible mount):
+# Any of the following puts the process in a private mount namespace.
+# A filesystem mounted there never appears on the host (MountFlags=shared
+# does not fix it; confirmed on Debian 13). They stay off:
+#   ProtectSystem, ProtectHome, PrivateTmp, PrivateDevices,
+#   ProtectKernelModules, ProtectKernelTunables, ProtectKernelLogs,
+#   ProtectControlGroups,
+#   ReadWritePaths, BindPaths, InaccessiblePaths, TemporaryFileSystem,
+#   RootDirectory.
+# ProtectControlGroups was never set. It must stay off: turning it on
+# also creates a private mount namespace and hides the LUKS mount.
+# ProtectClock and ProtectHostname do not, and stay on.
+# PrivateDevices= is off so cryptsetup can see the real device nodes.
+# SystemCallFilter adds @mount because @system-service on systemd 255 does
+# not include mount or umount2. CAP_IPC_LOCK is added so cryptsetup can
+# mlock the passphrase; the rest of the bounding set is the review's list.
+# RestrictAddressFamilies has AF_UNIX and AF_NETLINK only (device-mapper).
+# There is no AF_INET. If cryptsetup fails with EPERM or SIGSYS, the next
+# place to look is a missing DeviceAllow= for the container's block device
+# and, only if journald reports a blocked mknod, adding that syscall.
+# MemoryDenyWriteExecute=yes applies to cryptsetup as well; if a build of
+# cryptsetup refuses to start under it, set it to no and record why.
+#
+# StopWhenUnneeded=yes: this unit is only pulled in by the listener.
+# When the listener exits (unlock, or ExecCondition skip because the
+# volume is already open) nothing needs the helper, so CAP_SYS_ADMIN
+# does not stay running.
+
+[Unit]
+Description=Privileged helper for the HTTPS unlock prompt
+# DeviceAllow=block-loop and block-device-mapper are resolved from
+# /proc/devices at start. Those names exist only after loop, dm_mod, and
+# dm_crypt are loaded (contrib/modules-load.d/web-unlock.conf).
+After=systemd-modules-load.service
+Before=web-unlock.service
+DefaultDependencies=yes
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/web-unlock --helper --config /etc/web-unlock/web-unlock.conf
+# Separate from the listener's RuntimeDirectory. Stopping the listener
+# must not delete this socket (RuntimeDirectoryPreserve defaults to no).
+RuntimeDirectory=web-unlock-helper
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=no
+ProtectHome=no
+PrivateTmp=no
+PrivateDevices=no
+# These three create a private mount namespace. With them on, the LUKS
+# mount is visible only inside the helper and the listener reports
+# "unlock failed". They must be no.
+ProtectKernelModules=no
+ProtectKernelTunables=no
+ProtectKernelLogs=no
+ProtectControlGroups=no
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_IPC_LOCK
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero r
+DeviceAllow=/dev/full rw
+DeviceAllow=/dev/random r
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/mapper/control rw
+DeviceAllow=block-device-mapper rwm
+DeviceAllow=/dev/loop-control rw
+DeviceAllow=block-loop rwm
+
+[Install]
+WantedBy=web-unlock.service

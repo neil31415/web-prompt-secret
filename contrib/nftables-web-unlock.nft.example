@@ -1,0 +1,14 @@
+# Example only. This file is not installed or loaded by the tool.
+# Replace the interface, the admin prefix, and the port, then load it
+# with nft only on a machine you are prepared to lock yourself out of.
+#
+# table inet web_unlock {
+#   chain input {
+#     type filter hook input priority 0; policy drop;
+#     iif "lo" accept
+#     ct state established,related accept
+#     ip saddr 192.0.2.0/24 tcp dport 8443 accept
+#     ip6 saddr 2001:db8::/64 tcp dport 8443 accept
+#     tcp dport 22 accept
+#   }
+# }

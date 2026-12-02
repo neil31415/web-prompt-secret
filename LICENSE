@@ -1,6 +1,11 @@
 MIT License
 
 Copyright (c) 2021 Matt Forrester
+Copyright (c) 2026 neil31415
+
+The original work is forbesmyester/web-prompt-secret, commit
+d0772bf764c5b3e554aff3c5497ffcbe39e4127e. Modifications in this fork
+are released under the same MIT license.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -1,0 +1,51 @@
+# Example configuration. Copy to /etc/web-unlock/web-unlock.conf and
+# replace every CHANGE_ME. Mode 0640, owner root. Do not put the
+# passphrase in this file, in the command line, or in an environment
+# variable. Documentation addresses are from TEST-NET (RFC 5737 / 3849);
+# they are not a real host.
+
+[web-unlock]
+bind = 192.0.2.10
+port = 8443
+tls_cert = /etc/web-unlock/tls/cert.pem
+tls_key = /etc/web-unlock/tls/key.pem
+tls_san_dns = unlock.example
+tls_san_ip = 192.0.2.10
+allow_host = unlock.example
+allow_cidr = 192.0.2.0/24
+watch_device = /dev/mapper/CHANGE_ME
+watch_mount = /var/lib/CHANGE_ME
+mapper_name = CHANGE_ME
+poll_interval = 2
+mark_interval = 60
+ttl_seconds = 43200
+max_failures = 10
+lockout_seconds = 900
+backoff_after = 3
+backoff_initial = 2
+backoff_factor = 2
+backoff_cap = 300
+unlock_timeout = 120
+confirm_seconds = 5
+connection_timeout = 10
+max_connections = 8
+max_body = 4096
+state_dir = /run/web-unlock
+fingerprint_file = /run/web-unlock/cert.fingerprint
+# Written inside the listener RuntimeDirectory, which the unit creates
+# and which the web-unlock user can write. Do not point this at
+# /var/lib/node_exporter: that path is missing or read-only for the listener.
+textfile = /run/web-unlock/web_unlock.prom
+helper_socket = /run/web-unlock-helper/helper.sock
+helper_user = web-unlock
+label = Disk passphrase
+success = Unlocked. This prompt will close.
+# Empty allow_cidr is a hard error. Set allow_any_source = true only
+# to accept every source address on purpose.
+allow_any_source = false
+allow_unspecified_bind = false
+strip_newline = false
+# The 4th argument is the unit started with systemctl start --no-block
+# after a successful mount. Omit it to use the script default
+# (warpgate.service). unlock-ssh passes the same optional argument.
+unlock_command = /usr/local/sbin/luks-open-and-mount /srv/CHANGE_ME.luks CHANGE_ME /var/lib/CHANGE_ME warpgate.service
