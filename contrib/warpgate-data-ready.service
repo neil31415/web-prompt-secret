@@ -1,10 +1,12 @@
-# Optional manual waiter. Do NOT enable this unit and do NOT give it
-# WantedBy=multi-user.target. An infinite oneshot in the boot transaction
-# keeps is-system-running at "starting" for as long as the volume is locked.
+# Optional manual waiter for an operator shell. It is not how the
+# application is started, and it must not be enabled.
+# Do NOT give it WantedBy=multi-user.target: an infinite oneshot in the
+# boot transaction keeps is-system-running at "starting" while locked.
 #
-# Boot uses contrib/warpgate-data.path instead. That path unit is active
-# immediately, so boot finishes, and it starts the dependent service only
-# when the path is a mount point. The dependent therefore still waits.
+# The application is started by luks-open-and-mount
+# (`systemctl start --no-block <unit>`) after the mount succeeds.
+# ConditionPathIsMountPoint= on the application unit skips a boot-time
+# start while the volume is locked.
 
 [Unit]
 Description=Wait until the encrypted volume is mounted (manual only)

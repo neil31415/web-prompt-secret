@@ -124,6 +124,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(settings.port, 9)
         self.assertEqual(settings.command, ('/bin/true',))
         self.assertEqual(settings.lockout_seconds, 900.0)
+        self.assertIs(settings.allow_any_source, False)
+        self.assertFalse(web_unlock.client_allowed('127.0.0.1', settings))
         os.chmod(path, 0o666)
         with self.assertRaises(web_unlock.ConfigError):
             web_unlock.load_settings(['--config', path])
@@ -316,13 +318,23 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertNotIn('WantedBy=', ready_active)
         self.assertNotIn('[Install]', ready_active)
-        path_unit = open(os.path.join(ROOT, 'contrib/warpgate-data.path'), encoding='utf-8').read()
-        self.assertIn('PathIsMountPoint=', path_unit)
-        self.assertIn('WantedBy=multi-user.target', path_unit)
-        self.assertNotIn('Requires=warpgate-data-ready.service', dropin)
+        self.assertFalse(os.path.exists(os.path.join(ROOT, 'contrib/warpgate-data.path')))
+        dropin_active = '\n'.join(
+            line for line in dropin.splitlines() if line and not line.lstrip().startswith('#')
+        )
+        self.assertFalse(any(
+            line.strip().startswith('PathIsMountPoint=') for line in dropin_active.splitlines()
+        ))
+        self.assertNotIn('Requires=warpgate-data-ready.service', dropin_active)
+        self.assertIn('ConditionPathIsMountPoint=/var/lib/CHANGE_ME', dropin_active)
         self.assertIn('RequiresMountsFor=', dropin)
         self.assertIn('Do not mask', dropin)
-        self.assertIn('warpgate-data.path', dropin)
+        active_listener = '\n'.join(
+            line for line in listener.splitlines() if line and not line.lstrip().startswith('#')
+        )
+        self.assertIn('ReadWritePaths=/run/web-unlock -/run/web-unlock-helper', active_listener)
+        self.assertIn('\nExecCondition=', '\n' + active_listener)
+        self.assertNotIn('ExecCondition=', listener.split('[Service]', 1)[0])
         upstream = os.path.join(ROOT, 'upstream/web-prompt-secret')
         self.assertFalse(os.stat(upstream).st_mode & 0o111)
         for script in (
@@ -340,6 +352,123 @@ class PolicyTests(unittest.TestCase):
         ssh = open(os.path.join(ROOT, 'contrib/unlock-ssh'), encoding='utf-8').read()
         self.assertIn('read -rs', ssh)
         self.assertIn("printf '%s'", ssh)
+
+    def test_allow_any_source_defaults_off_via_load_settings(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, 'web-unlock.conf')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '[web-unlock]\n'
+                'bind = 127.0.0.1\n'
+                'allow_cidr = 192.0.2.0/24\n'
+                'watch_device = /dev/mapper/example\n'
+                'watch_mount = /var/lib/example\n'
+                'unlock_command = /bin/true\n'
+            )
+        os.chmod(path, 0o640)
+        settings = web_unlock.load_settings(['--config', path])
+        self.assertIs(settings.allow_any_source, False)
+        self.assertFalse(web_unlock.client_allowed('127.0.0.1', settings))
+        self.assertTrue(web_unlock.client_allowed('192.0.2.10', settings))
+
+    def test_peer_check_rejects_root(self):
+        original = web_unlock.peer_uid
+        web_unlock.peer_uid = lambda _conn: 0
+        try:
+            self.assertFalse(web_unlock.peer_allowed(object(), 1000))
+            self.assertFalse(web_unlock.peer_allowed(object(), os.getuid() or 1))
+            self.assertTrue(web_unlock.peer_allowed(object(), 0))
+        finally:
+            web_unlock.peer_uid = original
+
+    def test_luks_script_starts_dependent_only_after_mount(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        called = os.path.join(directory, 'systemctl-args')
+
+        def write_bin(name, body):
+            path = os.path.join(directory, name)
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('#!/bin/sh\n%s\n' % body)
+            os.chmod(path, 0o755)
+            return path
+
+        write_bin('systemctl', 'printf "%s\\n" "$@" >> "$CALL"')
+        write_bin('cryptsetup-ok', 'exit 0')
+        write_bin('mount-ok', 'exit 0')
+        write_bin('mount-fail', 'exit 1')
+        script = os.path.join(ROOT, 'contrib/luks-open-and-mount')
+        base = os.environ.copy()
+        base['PATH'] = directory + os.pathsep + base.get('PATH', '')
+        base['CRYPTSETUP'] = os.path.join(directory, 'cryptsetup-ok')
+        base['CALL'] = called
+
+        def run(mount_bin, args):
+            if os.path.exists(called):
+                os.remove(called)
+            env = dict(base)
+            env['MOUNT'] = os.path.join(directory, mount_bin)
+            return subprocess.run(
+                [script] + args,
+                input=b'secret-not-for-argv',
+                capture_output=True,
+                env=env,
+            )
+
+        success = run('mount-ok', ['container', 'mapper', '/mnt', 'app.service'])
+        self.assertEqual(success.returncode, 0, success.stderr.decode())
+        self.assertEqual(
+            open(called, encoding='utf-8').read().splitlines(),
+            ['start', '--no-block', 'app.service'],
+        )
+        self.assertNotIn(b'secret-not-for-argv', success.stdout + success.stderr)
+
+        failed = run('mount-fail', ['container', 'mapper', '/mnt', 'app.service'])
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(os.path.exists(called))
+        self.assertNotIn(b'secret-not-for-argv', failed.stdout + failed.stderr)
+
+        default = run('mount-ok', ['container', 'mapper', '/mnt'])
+        self.assertEqual(default.returncode, 0, default.stderr.decode())
+        self.assertEqual(
+            open(called, encoding='utf-8').read().splitlines(),
+            ['start', '--no-block', 'warpgate.service'],
+        )
+
+    def test_systemd_analyze_verify_contrib_units(self):
+        analyze = shutil.which('systemd-analyze')
+        if analyze is None:
+            self.skipTest('systemd-analyze is not installed')
+        units = [
+            os.path.join(ROOT, name) for name in (
+                'contrib/web-unlock.service',
+                'contrib/web-unlock-helper.service',
+                'contrib/warpgate-data-ready.service',
+            )
+        ]
+        proc = subprocess.run([analyze, 'verify'] + units, capture_output=True, text=True)
+        noise = []
+        for line in (proc.stderr + proc.stdout).splitlines():
+            if 'is not executable: No such file or directory' in line:
+                continue
+            if line.strip():
+                noise.append(line)
+        self.assertEqual(noise, [], '\n'.join(noise))
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        stub = os.path.join(directory, 'app.service')
+        dropin = open(
+            os.path.join(ROOT, 'contrib/dependent.service.d-unlock.conf'),
+            encoding='utf-8',
+        ).read()
+        with open(stub, 'w', encoding='utf-8') as handle:
+            handle.write(dropin)
+            handle.write('\n[Service]\nExecStart=/bin/true\n')
+        drop = subprocess.run([analyze, 'verify', stub], capture_output=True, text=True)
+        self.assertEqual(drop.returncode, 0, drop.stderr)
+        self.assertNotIn('Unknown key', drop.stderr)
+        self.assertNotIn('lacks path setting', drop.stderr)
 
 
 class CertificateTests(unittest.TestCase):

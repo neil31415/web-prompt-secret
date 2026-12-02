@@ -42,4 +42,7 @@ success = Unlocked. This prompt will close.
 allow_any_source = false
 allow_unspecified_bind = false
 strip_newline = false
-unlock_command = /usr/local/sbin/luks-open-and-mount /srv/CHANGE_ME.luks CHANGE_ME /var/lib/CHANGE_ME
+# The 4th argument is the unit started with systemctl start --no-block
+# after a successful mount. Omit it to use the script default
+# (warpgate.service). unlock-ssh passes the same optional argument.
+unlock_command = /usr/local/sbin/luks-open-and-mount /srv/CHANGE_ME.luks CHANGE_ME /var/lib/CHANGE_ME warpgate.service

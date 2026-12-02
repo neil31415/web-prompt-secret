@@ -134,7 +134,11 @@ Two units, on purpose. `ProtectSystem=strict`, `ProtectHome=`, and `PrivateTmp=`
 
 `ExecCondition=/usr/bin/test ! -e /dev/mapper/CHANGE_ME` skips the listener when the device is already there, so a successful exit does not restart into another prompt. `Restart=on-failure` re-arms the listener after a crash or after the optional TTL (default 12 hours, exit status 2). The helper socket survives that restart. Do not order the listener before `sshd` or before `multi-user.target`.
 
-`contrib/warpgate-data.path` is what should be enabled. It becomes active immediately (`PathIsMountPoint=`), so boot reaches multi-user while the volume is locked, and it starts the application only once the path is a mount. `contrib/warpgate-data-ready.service` is a manual infinite waiter and must not be installed into `multi-user.target`. `contrib/dependent.service.d-unlock.conf` does not `Requires=` that oneshot. Do not mask the application. Do not enable the application unit itself into `multi-user.target`, or `RequiresMountsFor=` will sit in the boot transaction until unlock.
+Enable the application unit itself (`WantedBy=multi-user.target`). Install `contrib/dependent.service.d-unlock.conf` as a drop-in. `ConditionPathIsMountPoint=` skips that start while the directory is not a mount: boot finishes, and the skip is not a failure. There is no `.path` unit. `PathIsMountPoint=` is not a systemd directive and a path unit without a real path setting is refused.
+
+`luks-open-and-mount` is what the web helper and `unlock-ssh` both run. After the mount succeeds it runs `systemctl start --no-block UNIT`. `UNIT` is the optional 4th argument, or `DEPENDENT_UNIT`, or `warpgate.service`. Put the unit name on `unlock_command` in the config. A failed open or a failed mount does not start it; a failed mount also runs `cryptsetup close`.
+
+`contrib/warpgate-data-ready.service` is kept as a manual foreground wait for an operator shell. It is not enabled and it does not start the application. Do not mask the application.
 
 Optional, and not applied by this repository: an nftables rule that accepts the admin prefix to the unlock port and drops the rest. See `contrib/nftables-web-unlock.nft.example`. `allow_cidr` is also enforced in the handler. A source outside that list is rejected and does not count toward lockout. Omitting `allow_cidr` refuses to start unless `allow_any_source` is set.
 

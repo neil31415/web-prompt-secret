@@ -4,12 +4,13 @@
 # argument and it is not exported.
 set -eu
 
-if [ "$#" -ne 3 ]; then
-  echo "usage: unlock-ssh CONTAINER MAPPER MOUNTPOINT" >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+  echo "usage: unlock-ssh CONTAINER MAPPER MOUNTPOINT [UNIT]" >&2
   exit 2
 fi
 
-if [ ! -x /usr/local/sbin/luks-open-and-mount ]; then
+OPENER=${LUKS_OPEN_AND_MOUNT:-/usr/local/sbin/luks-open-and-mount}
+if [ ! -x "$OPENER" ]; then
   echo "luks-open-and-mount is not installed" >&2
   exit 1
 fi
@@ -17,7 +18,9 @@ fi
 printf 'Passphrase: ' >&2
 IFS= read -rs p || exit 1
 printf '\n' >&2
-printf '%s' "$p" | /usr/local/sbin/luks-open-and-mount "$1" "$2" "$3"
+# Same script as the web helper. An omitted unit uses the script default
+# (warpgate.service, or $DEPENDENT_UNIT).
+printf '%s' "$p" | "$OPENER" "$1" "$2" "$3" "${4:-}"
 rc=$?
 unset p
 exit "$rc"

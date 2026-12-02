@@ -4,33 +4,54 @@
 # On mount failure the mapper is closed so a half-open volume is not left behind.
 # A volume that is already open is left alone (open fails, and this script
 # does not close it).
+#
+# After a successful mount, start the dependent unit without blocking:
+#   systemctl start --no-block UNIT
+# UNIT is the optional 4th argument, else $DEPENDENT_UNIT, else
+# warpgate.service. The web helper and unlock-ssh both call this script.
+# CRYPTSETUP and MOUNT override the binaries (tests only). The helper
+# does not pass the parent environment through, so production uses the
+# absolute paths below. systemctl is looked up on PATH so a test can
+# place a mock ahead of /usr/bin.
 set -eu
 
-if [ "$#" -ne 3 ]; then
-  echo "usage: luks-open-and-mount CONTAINER MAPPER MOUNTPOINT" >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+  echo "usage: luks-open-and-mount CONTAINER MAPPER MOUNTPOINT [UNIT]" >&2
   exit 2
 fi
 
 CONTAINER=$1
 MAPPER=$2
 MOUNTPOINT=$3
+DEPENDENT=${4:-${DEPENDENT_UNIT:-warpgate.service}}
 
-if [ -x /sbin/cryptsetup ]; then
-  CRYPTSETUP=/sbin/cryptsetup
-elif [ -x /usr/sbin/cryptsetup ]; then
-  CRYPTSETUP=/usr/sbin/cryptsetup
-else
-  echo "cryptsetup not found" >&2
-  exit 1
+case $DEPENDENT in
+  ''|*[!A-Za-z0-9:@._-]*)
+    echo "luks-open-and-mount: invalid unit name" >&2
+    exit 2
+    ;;
+esac
+
+if [ -z "${CRYPTSETUP:-}" ]; then
+  if [ -x /sbin/cryptsetup ]; then
+    CRYPTSETUP=/sbin/cryptsetup
+  elif [ -x /usr/sbin/cryptsetup ]; then
+    CRYPTSETUP=/usr/sbin/cryptsetup
+  else
+    echo "cryptsetup not found" >&2
+    exit 1
+  fi
 fi
 
-if [ -x /bin/mount ]; then
-  MOUNT=/bin/mount
-elif [ -x /usr/bin/mount ]; then
-  MOUNT=/usr/bin/mount
-else
-  echo "mount not found" >&2
-  exit 1
+if [ -z "${MOUNT:-}" ]; then
+  if [ -x /bin/mount ]; then
+    MOUNT=/bin/mount
+  elif [ -x /usr/bin/mount ]; then
+    MOUNT=/usr/bin/mount
+  else
+    echo "mount not found" >&2
+    exit 1
+  fi
 fi
 
 if ! "$CRYPTSETUP" open --type luks2 --key-file=- "$CONTAINER" "$MAPPER"; then
@@ -40,4 +61,14 @@ fi
 if ! "$MOUNT" "/dev/mapper/$MAPPER" "$MOUNTPOINT"; then
   "$CRYPTSETUP" close "$MAPPER" || true
   exit 1
+fi
+
+# The volume is open. A missing systemctl must not turn that into a
+# failure (the watcher would otherwise see a failed command).
+if command -v systemctl >/dev/null 2>&1; then
+  if ! systemctl start --no-block "$DEPENDENT"; then
+    echo "luks-open-and-mount: mounted, but could not start $DEPENDENT" >&2
+  fi
+else
+  echo "luks-open-and-mount: mounted; systemctl not found, not starting $DEPENDENT" >&2
 fi
