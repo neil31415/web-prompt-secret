@@ -81,7 +81,12 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('without TLS', caught.exception.detail)
 
     def test_relative_command_rejected(self):
-        settings = web_unlock.Settings(command=('true',), watch_device='/tmp/wps-device')
+        settings = web_unlock.Settings(
+            command=('true',),
+            watch_device='/tmp/wps-device',
+            watch_mount='/tmp/wps-mount',
+            allow_any_source=True,
+        )
         with self.assertRaises(web_unlock.ConfigError) as caught:
             web_unlock.validate(settings)
         self.assertEqual(caught.exception.reason, 'command_invalid')
@@ -122,6 +127,15 @@ class PolicyTests(unittest.TestCase):
         os.chmod(path, 0o666)
         with self.assertRaises(web_unlock.ConfigError):
             web_unlock.load_settings(['--config', path])
+        os.chmod(path, 0o644)
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.load_settings(['--config', path])
+        self.assertIn('world-accessible', caught.exception.detail)
+        link = os.path.join(directory, 'link.conf')
+        os.symlink(path, link)
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.load_settings(['--config', link])
+        self.assertIn('symlink', caught.exception.detail)
 
     def test_source_has_no_shell(self):
         text = open(os.path.join(ROOT, 'web_unlock.py'), encoding='utf-8').read()
@@ -268,9 +282,17 @@ class PolicyTests(unittest.TestCase):
             'SystemCallFilter=@system-service',
             'LimitCORE=0',
             'MemoryDenyWriteExecute=yes',
-            'PrivateDevices=no',
+            'User=web-unlock',
+            'Group=web-unlock',
+            'RuntimeDirectoryPreserve=yes',
+            'DevicePolicy=closed',
+            'DeviceAllow=/dev/null rw',
+            'DeviceAllow=/dev/urandom r',
         ):
             self.assertIn(needle, listener, needle)
+        self.assertNotIn('\nPrivateDevices=', '\n' + listener)
+        self.assertIn('RuntimeDirectory=web-unlock\n', listener)
+        self.assertNotIn('RuntimeDirectory=web-unlock-helper', listener)
         self.assertNotIn('CAP_SYS_ADMIN', listener.split('CapabilityBoundingSet=', 1)[1].splitlines()[0])
         active = '\n'.join(line for line in listener.splitlines() if line and not line.lstrip().startswith('#'))
         self.assertNotIn('Before=sshd', active)
@@ -284,11 +306,25 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('RestrictAddressFamilies=AF_UNIX AF_NETLINK', helper)
         self.assertNotIn('AF_INET ', helper.split('RestrictAddressFamilies=', 1)[1].splitlines()[0])
         self.assertIn('DeviceAllow=/dev/mapper/control rw', helper)
+        self.assertIn('RuntimeDirectory=web-unlock-helper', helper)
+        self.assertIn('StopWhenUnneeded=yes', helper)
+        self.assertNotIn('RuntimeDirectory=web-unlock\n', helper)
         self.assertIn('Type=oneshot', ready)
         self.assertIn('TimeoutStartSec=infinity', ready)
-        self.assertIn('Requires=warpgate-data-ready.service', dropin)
+        ready_active = '\n'.join(
+            line for line in ready.splitlines() if line and not line.lstrip().startswith('#')
+        )
+        self.assertNotIn('WantedBy=', ready_active)
+        self.assertNotIn('[Install]', ready_active)
+        path_unit = open(os.path.join(ROOT, 'contrib/warpgate-data.path'), encoding='utf-8').read()
+        self.assertIn('PathIsMountPoint=', path_unit)
+        self.assertIn('WantedBy=multi-user.target', path_unit)
+        self.assertNotIn('Requires=warpgate-data-ready.service', dropin)
         self.assertIn('RequiresMountsFor=', dropin)
         self.assertIn('Do not mask', dropin)
+        self.assertIn('warpgate-data.path', dropin)
+        upstream = os.path.join(ROOT, 'upstream/web-prompt-secret')
+        self.assertFalse(os.stat(upstream).st_mode & 0o111)
         for script in (
             'contrib/luks-open-and-mount',
             'contrib/unlock-ssh',
@@ -398,7 +434,8 @@ class CertificateTests(unittest.TestCase):
             handle.write('not-used\n')
         os.chmod(key, 0o644)
         web_unlock.tighten_private_file(key)
-        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o640)
+        self.assertFalse(stat.S_IMODE(os.stat(key).st_mode) & 0o007)
 
 
 class ServerTests(unittest.TestCase):
@@ -449,6 +486,9 @@ class ServerTests(unittest.TestCase):
             tls_cert=self.cert,
             tls_key=self.key,
             watch_device=os.path.join(directory, 'device'),
+            watch_mount='/',
+            mounted_fn=lambda _path: True,
+            allow_any_source=True,
             state_dir=os.path.join(directory, 'state'),
             poll_interval=0.05,
             mark_interval=3600,
@@ -567,11 +607,84 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 400)
         status, _headers, _body = self.request(server, 'GET', '/../unlock')
         self.assertEqual(status, 404)
+        status, _headers, _body = self.request(
+            server, 'GET', '/unlock?passphrase=%s' % SENTINEL,
+        )
+        self.assertEqual(status, 400)
+        status, _headers, _body = self.request(
+            server, 'GET', '/unlock?secret=%s' % SENTINEL,
+        )
+        self.assertEqual(status, 400)
         self.assertFalse(os.path.exists(counter))
         self.assertNotIn(SENTINEL, self.log_text())
         self.assertNotIn('secret=', self.log_text())
         self.assertIn('path=-', self.log_text())
         self.assertTrue(thread.is_alive())
+
+    def test_exit_zero_without_the_target_is_not_unlock(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        device = os.path.join(directory, 'device')
+        script = self.write_script(
+            directory,
+            'import sys\n'
+            'sys.stdin.buffer.read()\n'
+            'open(sys.argv[1], "a").write("1")\n'
+            'raise SystemExit(0)\n',
+        )
+        settings = self.settings(
+            directory,
+            command=(script, counter),
+            watch_device=device,
+            confirm_seconds=0.3,
+            mounted_fn=lambda _path: True,
+        )
+        server, thread, _box = self.start_server(settings)
+        token, _page, _headers = self.csrf_and_page(server)
+        status, _headers, body = self.post_form(server, token, SENTINEL)
+        self.assertEqual(status, 403)
+        self.assertEqual(body, b'unlock failed\n')
+        self.assertEqual(open(counter, encoding='utf-8').read(), '1')
+        self.assertFalse(os.path.exists(device))
+        self.assertTrue(thread.is_alive())
+        self.assertIn('reason=unlock_unconfirmed', self.log_text())
+        self.assertNotIn(SENTINEL, self.log_text())
+        kind, _retry = server.gate.status()
+        self.assertEqual(server.gate.failures, 1)
+        self.assertIn(kind, ('open', 'backoff'))
+
+    def test_both_watches_and_allow_cidr_are_required(self):
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.validate(web_unlock.Settings(
+                command=('/bin/true',),
+                watch_device='/dev/mapper/example',
+                allow_any_source=True,
+            ))
+        self.assertIn('both watch_device and watch_mount', caught.exception.detail)
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.validate(web_unlock.Settings(
+                command=('/bin/true',),
+                watch_device='/dev/mapper/example',
+                watch_mount='/var/lib/example',
+                allow_any_source=False,
+            ))
+        self.assertIn('allow_cidr', caught.exception.detail)
+        import pwd
+        name = pwd.getpwuid(os.getuid()).pw_name
+        resolved = web_unlock.Settings(
+            helper=True,
+            helper_socket='/tmp/wps-helper.sock',
+            helper_user=name,
+            command=('/bin/true',),
+        )
+        web_unlock.validate(resolved, helper=True)
+        self.assertEqual(resolved.helper_uid, os.getuid())
+        self.assertGreaterEqual(resolved.helper_gid, 0)
+        with self.assertRaises(web_unlock.ConfigError) as caught:
+            web_unlock.assert_listener_not_root(
+                web_unlock.Settings(helper_user=name, helper=False), 0,
+            )
+        self.assertIn('as root', caught.exception.detail)
 
     def test_wrong_passphrase_is_generic_and_absent_from_logs(self):
         directory = self.scratch()
@@ -803,6 +916,7 @@ class ServerTests(unittest.TestCase):
         settings = self.settings(
             directory,
             command=(script, counter),
+            allow_any_source=False,
             allow_networks=(ipaddress.ip_network('192.0.2.0/24'),),
         )
         server, _thread, _box = self.start_server(settings)
@@ -1154,6 +1268,8 @@ class ServerTests(unittest.TestCase):
                     'tls_cert = %s' % self.cert,
                     'tls_key = %s' % self.key,
                     'watch_device = %s' % device,
+                    'watch_mount = /',
+                    'allow_any_source = true',
                     'state_dir = %s' % state,
                     'poll_interval = 0.1',
                     'mark_interval = 3600',
@@ -1230,7 +1346,8 @@ class ServerTests(unittest.TestCase):
             handle.write(
                 '[web-unlock]\nbind = 127.0.0.1\nport = 0\n'
                 'tls_cert = %s\ntls_key = %s\n'
-                'watch_device = %s\nstate_dir = %s\n'
+                'watch_device = %s\nwatch_mount = /\n'
+                'allow_any_source = true\nstate_dir = %s\n'
                 'unlock_command = /bin/true\n'
                 % (cert, key, os.path.join(directory, 'missing'), os.path.join(directory, 'state'))
             )

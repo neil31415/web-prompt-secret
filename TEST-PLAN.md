@@ -71,6 +71,12 @@ Setup parameters and pass/fail text are the review's section 9. Summary of what 
 | T16 | none | vzdump of ciphertext only. Stop-ship if the canary or passphrase appears |
 | T17 | none | RAM, 50 failures, no OOM |
 | T18 | missing/garbage cert refuses to start; bind retry does not switch address; already-unlocked returns before listen | network-online race, missing container, mount failure closes the mapper, distinct `state=error` lines on the VM |
+| N1 | unit files: helper `RuntimeDirectory=web-unlock-helper`, listener `RuntimeDirectoryPreserve=yes` (`test_shipped_units_and_scripts`) | **Not provable without systemd.** Restart the listener (kill, and a TTL of 60s) while the helper stays up. `helper.sock` must still exist and a web unlock must succeed. State and fingerprint files must still be present after the listener stops |
+| N2 | listener `User=web-unlock`; helper resolves `helper_user` and refuses a root listener (`test_both_watches_and_allow_cidr_are_required`); socket mode 0660 when root publishes it | Confirm the service user can connect and that uid 0 is rejected by the helper. Confirm `/proc/1/mountinfo` fallback |
+| N3 | `StopWhenUnneeded=yes` on the helper unit | After unlock, and on a boot where `ExecCondition` skips the listener, the helper must not stay active |
+| N4 | path unit is `WantedBy=multi-user`; the infinite oneshot has no `[Install]`; the drop-in does not `Requires=` it | While locked, `is-system-running` reaches `running` and sshd is up. The application stays down until `PathIsMountPoint` fires |
+| N6 | empty `allow_cidr` denies; both watch paths required; config owner, symlink, and world access checked | A mount that fails after `cryptsetup open` leaves the prompt up (both targets). Config is root:web-unlock 0640 on the VM |
+| Device policy | listener `DevicePolicy=closed` with only `/dev/null` and `/dev/urandom` | From the listener's cgroup, `lstat /dev/mapper/NAME` succeeds and `open` of that node fails. Not executed here |
 | T19 | none | Destroy scratch VMs and artifacts |
 
 Exit criteria from the review still apply: no Medium or higher finding, and T7, T12, T13, T16 must pass, before anything is pointed at a production host.

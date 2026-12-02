@@ -1,6 +1,7 @@
 # Privileged unlock helper. No IP network. Reads one passphrase per
-# connection from a root-only UNIX socket and runs the configured command
-# with that passphrase on stdin.
+# connection from a group-accessible UNIX socket and runs the configured
+# command with that passphrase on stdin. SO_PEERCRED must be the
+# web-unlock user, not root.
 #
 # RELAXATIONS (required for a host-visible mount):
 # ProtectSystem=, ProtectHome=, and PrivateTmp= each put the process in a
@@ -16,17 +17,25 @@
 # and, only if journald reports a blocked mknod, adding that syscall.
 # MemoryDenyWriteExecute=yes applies to cryptsetup as well; if a build of
 # cryptsetup refuses to start under it, set it to no and record why.
+#
+# StopWhenUnneeded=yes: this unit is only pulled in by the listener.
+# When the listener exits (unlock, or ExecCondition skip because the
+# volume is already open) nothing needs the helper, so CAP_SYS_ADMIN
+# does not stay running.
 
 [Unit]
 Description=Privileged helper for the HTTPS unlock prompt
 Before=web-unlock.service
 DefaultDependencies=yes
+StopWhenUnneeded=yes
 
 [Service]
 Type=exec
 ExecStart=/usr/local/sbin/web-unlock --helper --config /etc/web-unlock/web-unlock.conf
-RuntimeDirectory=web-unlock
-RuntimeDirectoryMode=0700
+# Separate from the listener's RuntimeDirectory. Stopping the listener
+# must not delete this socket (RuntimeDirectoryPreserve defaults to no).
+RuntimeDirectory=web-unlock-helper
+RuntimeDirectoryMode=0750
 Restart=on-failure
 RestartSec=2s
 UMask=0077

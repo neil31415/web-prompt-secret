@@ -43,15 +43,23 @@ install -m 0755 web_unlock.py /usr/local/sbin/web-unlock
 install -m 0755 contrib/luks-open-and-mount /usr/local/sbin/luks-open-and-mount
 install -m 0755 contrib/unlock-ssh /usr/local/sbin/unlock-ssh
 install -m 0755 contrib/wait-for-mount /usr/local/sbin/wait-for-mount
-install -d -m 0750 /etc/web-unlock
-install -m 0640 contrib/web-unlock.conf.example /etc/web-unlock/web-unlock.conf
+systemd-sysusers contrib/web-unlock.sysusers
+install -d -m 0750 -o root -g web-unlock /etc/web-unlock /etc/web-unlock/tls
+install -m 0640 -o root -g web-unlock contrib/web-unlock.conf.example /etc/web-unlock/web-unlock.conf
 # edit /etc/web-unlock/web-unlock.conf — replace every CHANGE_ME
 install -m 0644 contrib/web-unlock-helper.service /etc/systemd/system/web-unlock-helper.service
 install -m 0644 contrib/web-unlock.service /etc/systemd/system/web-unlock.service
 # edit the mapper name in ExecCondition= and in the dependent units
 ```
 
-The first start creates `/etc/web-unlock/tls/cert.pem` and `key.pem` if both are missing (mode `0600`, directory `0700`). If only one of the two exists, the process refuses to start rather than overwrite the other. To rotate, delete both and start again. The new fingerprint has to be distributed out of band. The validity is 397 days; an expired certificate is not served and is not regenerated automatically.
+The listener is the system user `web-unlock`, not root. After the certificate is created, the key and cert must be readable by that group and by nobody else:
+
+```sh
+chgrp web-unlock /etc/web-unlock/tls/cert.pem /etc/web-unlock/tls/key.pem
+chmod 0440 /etc/web-unlock/tls/cert.pem /etc/web-unlock/tls/key.pem
+```
+
+Mint the certificate as root before enabling the units (the listener is not root, and `/etc/web-unlock` is read-only inside the unit, so the unit will not create the files). If both files are missing, a root run of `web-unlock` creates them mode `0600`. If only one of the two exists, it refuses to start rather than overwrite the other. Then `chgrp` and `chmod 0440` as above. To rotate, delete both and mint again. The new fingerprint has to be distributed out of band. The validity is 397 days; an expired certificate is not served and is not regenerated automatically.
 
 ## Configuration
 
@@ -62,7 +70,9 @@ web-unlock --config /etc/web-unlock/web-unlock.conf
 web-unlock --helper --config /etc/web-unlock/web-unlock.conf
 ```
 
-Watched paths: set `watch_device`, `watch_mount`, or both. If both are set, both must be present before the process treats the volume as unlocked. Device presence is `lstat` of the path (for example `/dev/mapper/NAME`). Mount presence is read from pid 1's mount table, so a private mount namespace does not hide a mount performed on the host.
+Both `watch_device` and `watch_mount` are required. The process treats the volume as unlocked only when every configured target is present, so a mapper that appears and is then closed after a failed mount does not take the prompt down. Device presence is `lstat` of the path (for example `/dev/mapper/NAME`). Mount presence is read from pid 1's mount table when that file is readable, and otherwise from `os.path.ismount` in this process's namespace. An unprivileged listener often cannot read pid 1's mountinfo; the fallback is what it uses. Confirm on the scratch VM that a host mount is visible to the listener.
+
+`allow_cidr` is required. An empty list denies every source. `allow_any_source = true` is the explicit opt-in to every address, and it should not be used on a non-loopback bind. The config file must be a regular file owned by root or the user running the process, not a symlink, not group-writable, and not world-accessible (0640 root:web-unlock).
 
 `strip_newline` defaults to false. Bytes are passed through unchanged. The bundled open script uses `cryptsetup open --key-file=-`, which does not strip a newline. Format the container the same way, and do not put a newline in the passphrase unless it was part of the passphrase at `luksFormat` time. The HTML field does not add one. `unlock-ssh` uses `read -rs` and `printf '%s'`, so the Enter key is not part of the passphrase.
 
@@ -119,14 +129,14 @@ unset p
 
 Two units, on purpose. `ProtectSystem=strict`, `ProtectHome=`, and `PrivateTmp=` each give the process a private mount namespace. A filesystem mounted inside that namespace is not visible to the rest of the machine and disappears when the process exits. The network-facing parser therefore does not mount anything.
 
-- `web-unlock.service` is the HTTPS listener. It keeps `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `MemoryDenyWriteExecute`, `LimitCORE=0`, `SystemCallFilter=@system-service`, and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`. Its capability set is only `CAP_NET_BIND_SERVICE` (needed for ports below 1024). `PrivateDevices` is off so it can see `/dev/mapper` appear. It does not run `cryptsetup`.
-- `web-unlock-helper.service` accepts one connection at a time on `/run/web-unlock/helper.sock` (mode `0600`) from uid 0, reads a length-prefixed passphrase, and runs the unlock command with that passphrase on stdin. It has no `AF_INET`. `ProtectSystem`, `ProtectHome`, and `PrivateTmp` are **off** so the mount is in the host namespace; that is the required relaxation, and the unit file says so. `SystemCallFilter` is `@system-service @mount` because systemd 255's `@system-service` does not include `mount` / `umount2`. `CAP_IPC_LOCK` is added so `cryptsetup` can `mlock` the passphrase. `DevicePolicy=closed` allows `/dev/null`, `/dev/urandom`, `/dev/mapper/control`, device-mapper block nodes, and loop devices. A container that is a partition also needs a `DeviceAllow=` for that partition.
+- `web-unlock.service` runs as `User=web-unlock` (a system user, not `DynamicUser`, so the helper can resolve the name). It keeps `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `MemoryDenyWriteExecute`, `LimitCORE=0`, `SystemCallFilter=@system-service`, and `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`. Its capability set is only `CAP_NET_BIND_SERVICE` (needed for ports below 1024). `DevicePolicy=closed` allows `/dev/null` and `/dev/urandom` only. The host `/dev` stays mounted, so `lstat` of `/dev/mapper/NAME` works without a `DeviceAllow=` for that node; `open` of the block device is denied. That has not been executed under systemd here; confirm it on the scratch VM. `RuntimeDirectory=web-unlock` with `RuntimeDirectoryPreserve=yes` keeps the state file and the fingerprint across a listener restart. It does not run `cryptsetup`.
+- `web-unlock-helper.service` accepts one connection at a time on `/run/web-unlock-helper/helper.sock` (directory `0750`, socket `0660` `root:web-unlock`) and accepts only the `web-unlock` uid (`SO_PEERCRED`). It has no `AF_INET`. Its runtime directory is `web-unlock-helper`, not the listener's, so a listener stop does not unlink the socket. `StopWhenUnneeded=yes` stops it when the listener is gone (unlocked, or skipped because the mapper already exists). `ProtectSystem`, `ProtectHome`, and `PrivateTmp` are **off** so the mount is in the host namespace; that is the required relaxation, and the unit file says so. `SystemCallFilter` is `@system-service @mount` because systemd 255's `@system-service` does not include `mount` / `umount2`. `CAP_IPC_LOCK` is added so `cryptsetup` can `mlock` the passphrase. `DevicePolicy=closed` allows `/dev/null`, `/dev/urandom`, `/dev/mapper/control`, device-mapper block nodes, and loop devices. A container that is a partition also needs a `DeviceAllow=` for that partition.
 
-`ExecCondition=/usr/bin/test ! -e /dev/mapper/CHANGE_ME` skips the listener when the device is already there, so a successful exit does not restart into another prompt. `Restart=on-failure` re-arms the listener after a crash or after the optional TTL (default 12 hours, exit status 2). Do not order the listener before `sshd` or before `multi-user.target`.
+`ExecCondition=/usr/bin/test ! -e /dev/mapper/CHANGE_ME` skips the listener when the device is already there, so a successful exit does not restart into another prompt. `Restart=on-failure` re-arms the listener after a crash or after the optional TTL (default 12 hours, exit status 2). The helper socket survives that restart. Do not order the listener before `sshd` or before `multi-user.target`.
 
-`contrib/warpgate-data-ready.service` is an example oneshot that waits until the mount exists. `contrib/dependent.service.d-unlock.conf` is the drop-in (`Requires=`, `After=`, `RequiresMountsFor=`). Do not mask the dependent service. While the oneshot is waiting, that service stays queued.
+`contrib/warpgate-data.path` is what should be enabled. It becomes active immediately (`PathIsMountPoint=`), so boot reaches multi-user while the volume is locked, and it starts the application only once the path is a mount. `contrib/warpgate-data-ready.service` is a manual infinite waiter and must not be installed into `multi-user.target`. `contrib/dependent.service.d-unlock.conf` does not `Requires=` that oneshot. Do not mask the application. Do not enable the application unit itself into `multi-user.target`, or `RequiresMountsFor=` will sit in the boot transaction until unlock.
 
-Optional, and not applied by this repository: an nftables rule that accepts the admin prefix to the unlock port and drops the rest. See `contrib/nftables-web-unlock.nft.example`. The handler can also enforce `allow_cidr`. A source outside that list is rejected and does not count toward lockout.
+Optional, and not applied by this repository: an nftables rule that accepts the admin prefix to the unlock port and drops the rest. See `contrib/nftables-web-unlock.nft.example`. `allow_cidr` is also enforced in the handler. A source outside that list is rejected and does not count toward lockout. Omitting `allow_cidr` refuses to start unless `allow_any_source` is set.
 
 While the underlying directory is not mounted, `chattr +i` on it makes a service that starts too early fail instead of writing plaintext onto the OS disk. That is an operator step, not something this program does.
 

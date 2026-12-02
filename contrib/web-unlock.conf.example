@@ -33,10 +33,13 @@ max_body = 4096
 state_dir = /run/web-unlock
 fingerprint_file = /run/web-unlock/cert.fingerprint
 textfile =
-helper_socket = /run/web-unlock/helper.sock
-helper_uid = 0
+helper_socket = /run/web-unlock-helper/helper.sock
+helper_user = web-unlock
 label = Disk passphrase
 success = Unlocked. This prompt will close.
+# Empty allow_cidr is a hard error. Set allow_any_source = true only
+# to accept every source address on purpose.
+allow_any_source = false
 allow_unspecified_bind = false
 strip_newline = false
 unlock_command = /usr/local/sbin/luks-open-and-mount /srv/CHANGE_ME.luks CHANGE_ME /var/lib/CHANGE_ME

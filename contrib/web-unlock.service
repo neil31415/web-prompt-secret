@@ -1,13 +1,14 @@
-# Network-facing unlock prompt.
-# Install both this unit and web-unlock-helper.service. The helper is the
-# only process that runs cryptsetup and mount, so this unit can keep a
-# private mount namespace. See README.md for the relaxations and for the
-# single-process alternative.
+# Network-facing unlock prompt. It does not run cryptsetup.
+# Install with web-unlock-helper.service. The helper has its own runtime
+# directory so stopping this unit cannot delete helper.sock.
 #
-# Replace CHANGE_ME with the mapper name (the last path component of the
-# device this unit watches). It must match watch_device in the config.
+# Replace CHANGE_ME with the mapper name. It must match watch_device.
 # SSH must come up while the volume is still locked. Do not order this
 # unit ahead of sshd, and do not order it ahead of multi-user.target.
+#
+# Create the user once (see contrib/web-unlock.sysusers):
+#   systemd-sysusers contrib/web-unlock.sysusers
+# The TLS key must be readable by that group: root:web-unlock mode 0440.
 
 [Unit]
 Description=HTTPS passphrase prompt for an encrypted volume
@@ -19,9 +20,14 @@ DefaultDependencies=yes
 
 [Service]
 Type=exec
+User=web-unlock
+Group=web-unlock
 ExecStart=/usr/local/sbin/web-unlock --config /etc/web-unlock/web-unlock.conf
+# Preserve state and the fingerprint across a restart (TTL re-arm, crash).
+# The helper socket is NOT in this directory.
 RuntimeDirectory=web-unlock
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 Restart=on-failure
 RestartSec=2s
 TimeoutStartSec=30s
@@ -31,9 +37,15 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# PrivateDevices=yes would hide /dev/mapper, so an unlock from SSH or the
-# console would never be observed. Left off on purpose.
-PrivateDevices=no
+# A private /dev would hide the mapper node. DevicePolicy=closed keeps
+# the host /dev mounted, so lstat of /dev/mapper/NAME still works, and
+# open() of block devices is denied by the devices cgroup. stat does not
+# require a DeviceAllow= entry; open does.
+# Confirm on the scratch VM (T3): the listener can lstat the mapper node
+# and open() of that node fails. Python only needs /dev/null and urandom.
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectKernelLogs=yes
@@ -52,7 +64,11 @@ SystemCallErrorNumber=EPERM
 # CAP_NET_BIND_SERVICE is only required when the port is below 1024.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-ReadWritePaths=/run/web-unlock
+# /run/web-unlock-helper is the helper's socket directory. A read-only
+# bind can make connect() return EROFS, so it is listed as writable.
+# The listener should not create files there; the socket is 0660
+# root:web-unlock and the directory is 0750.
+ReadWritePaths=/run/web-unlock /run/web-unlock-helper
 ReadOnlyPaths=/etc/web-unlock
 
 [Install]

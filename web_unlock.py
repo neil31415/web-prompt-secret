@@ -32,6 +32,7 @@ import json
 import logging
 import math
 import os
+import pwd
 import secrets
 import shlex
 import signal
@@ -484,21 +485,41 @@ def _reject_symlink(path, label):
         raise ConfigError('tls_unreadable', '%s has an unexpected size' % label)
 
 
+def _owned_by_root_or_us(st, label):
+    if st.st_uid not in (0, os.geteuid()):
+        raise ConfigError(
+            'config' if label == 'config file' else 'tls_key_perms',
+            '%s must be owned by root or uid %d' % (label, os.geteuid()),
+        )
+
+
 def tighten_private_file(path):
+    """Drop world access and group write. Group read may stay (mode 0440).
+
+    The listener runs as an unprivileged user and reads a root-owned key
+    via that user's group. Forcing 0600 would make the key unreadable.
+    """
     _reject_symlink(path, 'tls key')
-    mode = stat.S_IMODE(os.lstat(path).st_mode)
-    if mode & 0o077:
+    st = os.lstat(path)
+    _owned_by_root_or_us(st, 'tls key')
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o027:
+        tightened = (mode & ~0o027) | 0o400
         try:
-            os.chmod(path, 0o600)
+            os.chmod(path, tightened)
         except OSError as exc:
             raise ConfigError(
                 'tls_key_perms',
-                'tls key is readable by group or others and could not be tightened',
+                'tls key is world-accessible or group-writable and could not be tightened',
             ) from exc
-    mode = stat.S_IMODE(os.lstat(path).st_mode)
-    if mode & 0o077:
-        raise ConfigError('tls_key_perms', 'tls key is readable by group or others')
-    os.chmod(path, 0o600)
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if mode & 0o027:
+        raise ConfigError('tls_key_perms', 'tls key must not be world-accessible or group-writable')
+    if not os.access(path, os.R_OK):
+        raise ConfigError(
+            'tls_key_perms',
+            'tls key is not readable by uid %d; chgrp the service group and chmod 0440' % os.geteuid(),
+        )
 
 
 def generate_certificate(cert_path, key_path, dns_names, ip_addrs):
@@ -604,10 +625,12 @@ def load_certificate(settings):
         generate_certificate(cert_path, key_path, dns, ips)
     _reject_symlink(cert_path, 'tls certificate')
     tighten_private_file(key_path)
-    try:
-        os.chmod(cert_path, 0o600)
-    except OSError as exc:
-        raise ConfigError('tls_unreadable', 'could not set certificate permissions') from exc
+    cert_mode = stat.S_IMODE(os.lstat(cert_path).st_mode)
+    if cert_mode & 0o027:
+        try:
+            os.chmod(cert_path, (cert_mode & ~0o027) | 0o400)
+        except OSError as exc:
+            raise ConfigError('tls_unreadable', 'could not set certificate permissions') from exc
     with open(cert_path, 'rb') as handle:
         pem = handle.read()
     colon, _hexdigest, spki_b64, info = fingerprint_material(pem)
@@ -913,7 +936,7 @@ def run_helper(settings, stop_event=None):
         sock.bind(settings.helper_socket)
     finally:
         os.umask(previous)
-    os.chmod(settings.helper_socket, 0o600)
+    publish_helper_socket(settings.helper_socket, settings)
     sock.listen(1)
     sock.settimeout(0.5)
     LOG.info('WEBUNLOCK helper=ready')
@@ -943,6 +966,32 @@ def run_helper(settings, stop_event=None):
         except OSError:
             pass
     return 0
+
+
+def publish_helper_socket(path, settings):
+    """Let the unprivileged listener connect, and nobody else.
+
+    Root helper + ``helper_user``: directory 0750 root:<group>, socket 0660
+    root:<group>. Same-uid helper (tests): socket 0600, owner-only.
+    """
+    directory = os.path.dirname(path)
+    if settings.helper_gid < 0:
+        os.chmod(path, 0o600)
+        return
+    if os.geteuid() == settings.helper_uid:
+        os.chmod(path, 0o600)
+        return
+    if os.geteuid() != 0:
+        raise ConfigError('config', 'only root can hand the helper socket to %s' % settings.helper_user)
+    try:
+        os.chown(directory, 0, settings.helper_gid)
+        # Group traverse for the listener user only. Not world-accessible.
+        os.chmod(directory, 0o750)  # nosec B103
+        os.chown(path, 0, settings.helper_gid)
+        # Group connect for the listener user. Mode is not world-accessible.
+        os.chmod(path, 0o660)  # nosec B103
+    except OSError as exc:
+        raise ConfigError('config', 'could not set helper socket ownership') from exc
 
 
 def helper_exchange(settings, secret):
@@ -1031,10 +1080,13 @@ class Settings:
     fingerprint_file: str = ''
     textfile: str = ''
     helper_socket: str = ''
-    helper_uid: int = 0
+    helper_user: str = ''
+    helper_uid: int = -1
+    helper_gid: int = -1
     helper: bool = False
     label: str = 'Passphrase'
     success_message: str = 'Unlocked. This prompt will close.'
+    allow_any_source: bool = False
     allow_unspecified_bind: bool = False
     strip_newline: bool = False
     command: tuple = ()
@@ -1145,27 +1197,57 @@ def command_ok(command):
         clean_text('command argument', arg, 4096)
 
 
+def resolve_helper_identity(settings):
+    """Fill helper_uid from helper_user. An unset uid stays -1, not 0."""
+    if not settings.helper_user:
+        return
+    try:
+        record = pwd.getpwnam(settings.helper_user)
+    except KeyError as exc:
+        raise ConfigError('config', 'helper user %s does not exist' % settings.helper_user) from exc
+    settings.helper_uid = record.pw_uid
+    settings.helper_gid = record.pw_gid
+
+
+def assert_listener_not_root(settings, euid):
+    if settings.helper_user and not settings.helper and euid == 0:
+        raise ConfigError(
+            'config',
+            'refusing to run the listener as root; run it as %s' % settings.helper_user,
+        )
+
+
 def validate(settings, helper=False):
     refuse_secret_environment()
+    resolve_helper_identity(settings)
     if helper or settings.helper:
         if not settings.helper_socket:
             raise ConfigError('config', 'helper mode requires a helper socket path')
         clean_text('helper_socket', settings.helper_socket, 100)
+        if settings.helper_uid < 0:
+            raise ConfigError('config', 'set helper_user (or an explicit helper_uid) so the peer check is not uid 0')
         command_ok(settings.command)
         return
+    assert_listener_not_root(settings, os.geteuid())
     check_listen_policy(settings.bind, True, settings.allow_unspecified_bind)
-    if not settings.watch_device and not settings.watch_mount:
-        raise ConfigError('config', 'set watch_device, watch_mount, or both')
-    if settings.watch_device:
-        clean_text('watch_device', settings.watch_device, 4096)
-        if not os.path.isabs(settings.watch_device):
-            raise ConfigError('config', 'watch_device must be an absolute path')
-    if settings.watch_mount:
-        clean_text('watch_mount', settings.watch_mount, 4096)
-        if not os.path.isabs(settings.watch_mount):
-            raise ConfigError('config', 'watch_mount must be an absolute path')
+    if not settings.watch_device or not settings.watch_mount:
+        raise ConfigError(
+            'config',
+            'set both watch_device and watch_mount; one target exits while a failed mount is still locked',
+        )
+    clean_text('watch_device', settings.watch_device, 4096)
+    clean_text('watch_mount', settings.watch_mount, 4096)
+    if not os.path.isabs(settings.watch_device) or not os.path.isabs(settings.watch_mount):
+        raise ConfigError('config', 'watch_device and watch_mount must be absolute paths')
+    if not settings.allow_any_source and not settings.allow_networks:
+        raise ConfigError(
+            'config',
+            'allow_cidr is required; set allow_any_source=true only to opt into every source',
+        )
     if settings.helper_socket:
         clean_text('helper_socket', settings.helper_socket, 100)
+        if settings.helper_uid < 0:
+            raise ConfigError('config', 'set helper_user so the helper can identify this listener')
     command_ok(settings.command)
     for name in settings.tls_san_dns:
         clean_text('tls_san_dns', name, 255)
@@ -1178,14 +1260,30 @@ def validate(settings, helper=False):
         raise ConfigError('config', 'max_body cannot exceed 4096')
 
 
+def assert_config_file_safe(path):
+    """Owner is root or the current user. No symlink, no world access, no group write."""
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ConfigError('config', 'config file is not readable') from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ConfigError('config', 'config file must not be a symlink')
+    if not stat.S_ISREG(info.st_mode):
+        raise ConfigError('config', 'config file must be a regular file')
+    _owned_by_root_or_us(info, 'config file')
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o022:
+        raise ConfigError('config', 'config file must not be writable by group or others')
+    if mode & 0o007:
+        raise ConfigError('config', 'config file must not be world-accessible')
+
+
 def read_config_file(path):
     if not path:
         return {}
     if not os.path.isfile(path):
         raise ConfigError('config', 'config file not found')
-    mode = stat.S_IMODE(os.stat(path).st_mode)
-    if mode & 0o022:
-        raise ConfigError('config', 'config file must not be writable by group or others')
+    assert_config_file_safe(path)
     parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(path, encoding='utf-8')
@@ -1240,7 +1338,9 @@ def build_parser():
     parser.add_argument('--fingerprint-file')
     parser.add_argument('--textfile')
     parser.add_argument('--helper-socket')
+    parser.add_argument('--helper-user')
     parser.add_argument('--helper-uid', type=int)
+    parser.add_argument('--allow-any-source', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--label')
     parser.add_argument('--success')
     parser.add_argument('--allow-unspecified-bind', action=argparse.BooleanOptionalAction, default=None)
@@ -1308,10 +1408,16 @@ def load_settings(argv):
         fingerprint_file=clean_text('fingerprint_file', str(_pick(args.fingerprint_file, cfg, 'fingerprint_file', '') or ''), 4096),
         textfile=clean_text('textfile', str(_pick(args.textfile, cfg, 'textfile', '') or ''), 4096),
         helper_socket=clean_text('helper_socket', str(_pick(args.helper_socket, cfg, 'helper_socket', '') or ''), 100),
-        helper_uid=parse_int(_pick(args.helper_uid, cfg, 'helper_uid', 0), 'helper_uid', 0, 2 ** 31 - 1),
+        helper_user=clean_text('helper_user', str(_pick(args.helper_user, cfg, 'helper_user', '') or ''), 32),
+        helper_uid=_optional_uid(args.helper_uid, cfg),
         helper=bool(args.helper),
         label=clean_text('label', str(_pick(args.label, cfg, 'label', 'Passphrase')), 80),
         success_message=clean_text('success', str(_pick(args.success, cfg, 'success', 'Unlocked. This prompt will close.')), 200),
+        allow_any_source=(
+            args.allow_any_source
+            if args.allow_any_source is not None
+            else parse_bool(str(cfg.get('allow_any_source', 'false')), 'allow_any_source')
+        ),
         allow_unspecified_bind=(
             args.allow_unspecified_bind
             if args.allow_unspecified_bind is not None
@@ -1380,14 +1486,26 @@ def allowed_origins(settings):
     return origins
 
 
-def client_allowed(ip, networks):
-    if not networks:
+def _optional_uid(cli_value, cfg):
+    if cli_value is not None:
+        return parse_int(cli_value, 'helper_uid', 0, 2 ** 31 - 1)
+    raw = cfg.get('helper_uid', '')
+    if raw is None or str(raw).strip() == '':
+        return -1
+    return parse_int(raw, 'helper_uid', 0, 2 ** 31 - 1)
+
+
+def client_allowed(ip, settings):
+    """Empty allow_cidr denies everyone unless allow_any_source is set."""
+    if settings.allow_any_source:
         return True
+    if not settings.allow_networks:
+        return False
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    return any(addr in network for network in networks)
+    return any(addr in network for network in settings.allow_networks)
 
 
 # --- HTTP -------------------------------------------------------------------
@@ -1736,7 +1854,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ip = self.client_address[0]
         except (TypeError, IndexError, AttributeError):
             return False
-        return client_allowed(ip, self.server.settings.allow_networks)
+        return client_allowed(ip, self.server.settings)
 
     def _host_ok(self):
         host = self.headers.get('Host')

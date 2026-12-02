@@ -1,0 +1,19 @@
+# Starts the application when the volume is actually mounted.
+# Enable this unit, not the application unit and not the infinite oneshot.
+# A path unit becomes active as soon as it is listening, so multi-user
+# boot completes while the volume is locked. PathIsMountPoint does not
+# fire on the empty directory that exists on the OS disk before unlock.
+#
+# Copy to /etc/systemd/system/warpgate-data.path and replace CHANGE_ME
+# and the Unit= name. Requires systemd 250 or newer (PathIsMountPoint).
+
+[Unit]
+Description=Start the application when the encrypted volume is mounted
+DefaultDependencies=no
+
+[Path]
+PathIsMountPoint=/var/lib/CHANGE_ME
+Unit=warpgate.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,9 +1,13 @@
-# Example oneshot that stays "activating" until the volume is mounted.
-# Copy and rename it for the service that should wait. Do not mask that
-# service; order it after this one instead.
+# Optional manual waiter. Do NOT enable this unit and do NOT give it
+# WantedBy=multi-user.target. An infinite oneshot in the boot transaction
+# keeps is-system-running at "starting" for as long as the volume is locked.
+#
+# Boot uses contrib/warpgate-data.path instead. That path unit is active
+# immediately, so boot finishes, and it starts the dependent service only
+# when the path is a mount point. The dependent therefore still waits.
 
 [Unit]
-Description=Wait until the encrypted volume is mounted
+Description=Wait until the encrypted volume is mounted (manual only)
 After=web-unlock.service
 DefaultDependencies=no
 
@@ -12,6 +16,3 @@ Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=infinity
 ExecStart=/usr/local/sbin/wait-for-mount /var/lib/CHANGE_ME
-
-[Install]
-WantedBy=multi-user.target

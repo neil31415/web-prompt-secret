@@ -1,0 +1,5 @@
+# systemd-sysusers fragment. The listener is this user. The helper stays
+# root and checks SO_PEERCRED against this uid. DynamicUser is not used:
+# the helper resolves the name with the system password database, and a
+# dynamic user is not in that database.
+u web-unlock - "web-unlock listener" /nonexistent /usr/sbin/nologin
