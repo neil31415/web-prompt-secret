@@ -112,6 +112,10 @@ class BindGaveUp(Exception):
     pass
 
 
+class BindInterrupted(Exception):
+    """Stop was requested while waiting for the bind address to come up."""
+
+
 class Reject(Exception):
     """HTTP rejection that must not carry request bytes in its message."""
 
@@ -2224,9 +2228,17 @@ def make_server(settings, ssl_context, gate):
     return server
 
 
-def bind_with_retries(factory, present, sleep, monotonic, deadline):
+def bind_with_retries(factory, present, sleep, monotonic, deadline, stop_event=None):
+    """Bind, retrying while the address is not local yet.
+
+    ``stop_event`` is the listener's SIGTERM/SIGINT flag. The wait uses
+    that event so ``systemctl stop`` during ``bind_not_ready`` returns
+    immediately instead of sleeping out the retry delay.
+    """
     delay = 0.5
     while True:
+        if stop_event is not None and stop_event.is_set():
+            raise BindInterrupted()
         if present():
             return None
         try:
@@ -2235,9 +2247,15 @@ def bind_with_retries(factory, present, sleep, monotonic, deadline):
             if exc.errno not in RETRY_BIND_ERRNOS:
                 raise
             log_error_reason('bind_not_ready')
+            if stop_event is not None and stop_event.is_set():
+                raise BindInterrupted()
             if monotonic() >= deadline:
                 raise BindGaveUp()
-            sleep(delay)
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    raise BindInterrupted()
+            else:
+                sleep(delay)
             delay = min(5.0, delay * 2.0)
 
 
@@ -2326,7 +2344,15 @@ def run_listener(settings, stop_event=None, monotonic=time.monotonic, sleep=time
         return make_server(settings, context, gate)
 
     try:
-        server = bind_with_retries(factory, present, sleep, monotonic, deadline)
+        server = bind_with_retries(
+            factory, present, sleep, monotonic, deadline, stop_event=stop_event,
+        )
+    except BindInterrupted:
+        LOG.info(
+            'WEBUNLOCK state=exited reason=signal host=%s mapper=%s',
+            settings.host_label, settings.mapper_name,
+        )
+        return 0
     except BindGaveUp:
         log_error_reason('bind_failed')
         return 3

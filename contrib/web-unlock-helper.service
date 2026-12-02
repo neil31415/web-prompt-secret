@@ -33,6 +33,10 @@
 
 [Unit]
 Description=Privileged helper for the HTTPS unlock prompt
+# DeviceAllow=block-loop and block-device-mapper are resolved from
+# /proc/devices at start. Those names exist only after loop, dm_mod, and
+# dm_crypt are loaded (contrib/modules-load.d/web-unlock.conf).
+After=systemd-modules-load.service
 Before=web-unlock.service
 DefaultDependencies=yes
 StopWhenUnneeded=yes

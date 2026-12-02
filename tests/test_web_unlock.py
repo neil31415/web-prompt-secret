@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -244,6 +245,70 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertIsNone(result)
 
+    def test_bind_wait_honors_stop(self):
+        stop = threading.Event()
+        slept = []
+        calls = {'n': 0}
+
+        def factory():
+            calls['n'] += 1
+            stop.set()
+            raise OSError(errno.EADDRNOTAVAIL, 'not local')
+
+        def sleep(delay):
+            slept.append(delay)
+            time.sleep(delay)
+
+        started = time.monotonic()
+        with self.assertRaises(web_unlock.BindInterrupted):
+            web_unlock.bind_with_retries(
+                factory,
+                lambda: False,
+                sleep,
+                time.monotonic,
+                started + 30,
+                stop_event=stop,
+            )
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(slept, [])
+        self.assertLess(time.monotonic() - started, 1.0)
+
+        stop.clear()
+        calls['n'] = 0
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def handler(_signum, _frame):
+            stop.set()
+
+        def waiting_factory():
+            calls['n'] += 1
+            raise OSError(errno.EADDRNOTAVAIL, 'not local')
+
+        signal.signal(signal.SIGTERM, handler)
+
+        def poke():
+            time.sleep(0.05)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        poker = threading.Thread(target=poke)
+        poker.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaises(web_unlock.BindInterrupted):
+                web_unlock.bind_with_retries(
+                    waiting_factory,
+                    lambda: False,
+                    time.sleep,
+                    time.monotonic,
+                    started + 30,
+                    stop_event=stop,
+                )
+        finally:
+            poker.join(2)
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(calls['n'], 1)
+        self.assertLess(time.monotonic() - started, 2.0)
+
     def test_mountinfo_parser_and_live_root(self):
         sample = '36 35 98:0 / / rw - ext4 /dev/root rw\n' \
                  '40 36 0:1 / /mnt/my\\040disk rw - ext4 /dev/sdb rw\n'
@@ -314,6 +379,7 @@ class PolicyTests(unittest.TestCase):
         ):
             self.assertIn('%s=no' % key, helper_active)
             self.assertNotIn('%s=yes' % key, helper_active)
+        self.assertIn('After=systemd-modules-load.service', helper_active)
         for forbidden in (
             'ReadWritePaths=',
             'BindPaths=',
@@ -459,6 +525,37 @@ class PolicyTests(unittest.TestCase):
             open(called, encoding='utf-8').read().splitlines(),
             ['start', '--no-block', 'warpgate.service'],
         )
+
+    def test_modules_load_is_shipped_and_installed(self):
+        src = os.path.join(ROOT, 'contrib/modules-load.d/web-unlock.conf')
+        with open(src, encoding='utf-8') as handle:
+            lines = [
+                line.strip() for line in handle
+                if line.strip() and not line.strip().startswith('#')
+            ]
+        self.assertEqual(lines, ['loop', 'dm_mod', 'dm_crypt'])
+        with open(os.path.join(ROOT, 'README.md'), encoding='utf-8') as handle:
+            readme = handle.read()
+        install = (
+            'install -D -m 0644 contrib/modules-load.d/web-unlock.conf '
+            '/etc/modules-load.d/web-unlock.conf'
+        )
+        self.assertIn(install, readme)
+        dest_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, dest_root, True)
+        installed = os.path.join(dest_root, 'etc/modules-load.d/web-unlock.conf')
+        proc = subprocess.run(
+            ['install', '-D', '-m', '0644', src, installed],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(installed, encoding='utf-8') as handle:
+            copied = [
+                line.strip() for line in handle
+                if line.strip() and not line.strip().startswith('#')
+            ]
+        self.assertEqual(copied, ['loop', 'dm_mod', 'dm_crypt'])
+        self.assertEqual(stat.S_IMODE(os.stat(installed).st_mode), 0o644)
 
     def test_systemd_analyze_verify_contrib_units(self):
         analyze = shutil.which('systemd-analyze')
@@ -1666,6 +1763,31 @@ class ServerTests(unittest.TestCase):
             open(os.path.join(settings.state_dir, 'state'), encoding='utf-8').read(),
             'unlocked\n',
         )
+
+    def test_stop_during_bind_wait_exits_clean(self):
+        directory = self.scratch()
+        settings = self.settings(directory, ttl=30)
+        real_make = web_unlock.make_server
+        calls = {'n': 0}
+
+        stop = threading.Event()
+
+        def fail_bind(_settings, _context, _gate):
+            calls['n'] += 1
+            stop.set()
+            raise OSError(errno.EADDRNOTAVAIL, 'not local')
+
+        web_unlock.make_server = fail_bind
+        started = time.monotonic()
+        try:
+            code = web_unlock.run_listener(settings, stop_event=stop)
+        finally:
+            web_unlock.make_server = real_make
+        self.assertEqual(code, 0)
+        self.assertEqual(calls['n'], 1)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn('reason=signal', self.log_text())
+        self.assertNotIn('reason=bind_failed', self.log_text())
 
     def test_ttl_exits_nonzero(self):
         directory = self.scratch()
