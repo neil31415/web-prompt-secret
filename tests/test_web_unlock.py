@@ -557,7 +557,7 @@ class PolicyTests(unittest.TestCase):
                 'port = 8444\n'
                 'allow_cidr = 192.0.2.0/24\n'
                 'allow_host = warpgate\n'
-                'allow_origin = https://Unlock.Verling.World, https://unlock.verling.world:443\n'
+                'allow_origin = https://Unlock.Example.Com, https://unlock.example.com:443\n'
                 'watch_device = /dev/mapper/example\n'
                 'watch_mount = /var/lib/example\n'
                 'unlock_command = /bin/true\n'
@@ -566,18 +566,18 @@ class PolicyTests(unittest.TestCase):
         settings = web_unlock.load_settings(['--config', path])
         self.assertEqual(
             settings.allow_origins,
-            ('https://unlock.verling.world', 'https://unlock.verling.world:443'),
+            ('https://unlock.example.com', 'https://unlock.example.com:443'),
         )
         hosts = web_unlock.allowed_host_set(settings)
         origins = web_unlock.allowed_origins(settings)
         self.assertIn('warpgate', hosts)
         self.assertIn('warpgate:8444', hosts)
-        self.assertNotIn('unlock.verling.world', hosts)
-        self.assertNotIn('unlock.verling.world:443', hosts)
+        self.assertNotIn('unlock.example.com', hosts)
+        self.assertNotIn('unlock.example.com:443', hosts)
         self.assertIn('https://warpgate', origins)
         self.assertIn('https://warpgate:8444', origins)
-        self.assertIn('https://unlock.verling.world', origins)
-        self.assertIn('https://unlock.verling.world:443', origins)
+        self.assertIn('https://unlock.example.com', origins)
+        self.assertIn('https://unlock.example.com:443', origins)
         self.assertFalse(web_unlock.client_allowed('203.0.113.5', settings))
         self.assertTrue(web_unlock.client_allowed('192.0.2.10', settings))
         replaced = web_unlock.load_settings([
@@ -591,27 +591,27 @@ class PolicyTests(unittest.TestCase):
         settings = web_unlock.Settings(
             bind='192.0.2.10',
             port=8444,
-            allow_hosts=('unlock.verling.world',),
+            allow_hosts=('unlock.example.com',),
             tls_san_dns=('warpgate',),
             tls_san_ip=('192.0.2.10',),
         )
         hosts = web_unlock.allowed_host_set(settings)
         origins = web_unlock.allowed_origins(settings)
-        self.assertIn('unlock.verling.world', hosts)
-        self.assertIn('unlock.verling.world:8444', hosts)
-        self.assertNotIn('unlock.verling.world:443', hosts)
-        self.assertIn('https://unlock.verling.world', origins)
-        self.assertIn('https://unlock.verling.world:8444', origins)
-        self.assertNotIn('https://unlock.verling.world:443', origins)
+        self.assertIn('unlock.example.com', hosts)
+        self.assertIn('unlock.example.com:8444', hosts)
+        self.assertNotIn('unlock.example.com:443', hosts)
+        self.assertIn('https://unlock.example.com', origins)
+        self.assertIn('https://unlock.example.com:8444', origins)
+        self.assertNotIn('https://unlock.example.com:443', origins)
         self.assertIn('https://192.0.2.10', origins)
         self.assertIn('https://192.0.2.10:8444', origins)
         on_443 = web_unlock.Settings(
             bind='192.0.2.10',
             port=443,
-            allow_hosts=('unlock.verling.world',),
+            allow_hosts=('unlock.example.com',),
         )
-        self.assertIn('unlock.verling.world:443', web_unlock.allowed_host_set(on_443))
-        self.assertIn('https://unlock.verling.world', web_unlock.allowed_origins(on_443))
+        self.assertIn('unlock.example.com:443', web_unlock.allowed_host_set(on_443))
+        self.assertIn('https://unlock.example.com', web_unlock.allowed_origins(on_443))
 
     def test_allow_any_source_defaults_off_via_load_settings(self):
         directory = tempfile.mkdtemp()
@@ -1681,7 +1681,7 @@ class ServerTests(unittest.TestCase):
         server, _thread, _box = self.start_server(self.settings(
             directory,
             command=(script, counter),
-            allow_origins=('https://unlock.verling.world',),
+            allow_origins=('https://unlock.example.com',),
         ))
         token, _page, _headers = self.csrf_and_page(server)
         port = server.server_address[1]
@@ -1690,7 +1690,7 @@ class ServerTests(unittest.TestCase):
             server, 'POST', '/unlock', body=body,
             headers={
                 'Content-Type': 'application/x-www-form-urlencoded',
-                'Origin': 'https://unlock.verling.world',
+                'Origin': 'https://unlock.example.com',
             },
         )
         self.assertEqual(status, 403)
@@ -1708,7 +1708,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(open(counter, encoding='utf-8').read(), '1')
         status, _headers, payload = self.request(
             server, 'GET', '/',
-            headers={'Host': 'unlock.verling.world'},
+            headers={'Host': 'unlock.example.com'},
         )
         self.assertEqual(status, 403)
         self.assertEqual(payload, b'rejected\n')
