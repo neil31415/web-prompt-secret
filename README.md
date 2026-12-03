@@ -135,7 +135,7 @@ unset p
 
 The checks that matter are the TCP peer address (`allow_cidr`), the `Host` header, and, when the browser sends it, `Origin`. Nothing in this program reads `X-Forwarded-For`, `X-Real-IP`, or the PROXY protocol. A `send-proxy` line would be parsed as HTTP and rejected. There is no trusted-proxy mode: a forwarding header is chosen by the client, so honoring it would let anyone who can open the port pick the address that is allowed.
 
-`allowed_origins` includes `https://name` and `https://name:<listen-port>` for every name in `bind`, `allow_host`, `tls_san_dns`, and `tls_san_ip`. The port-less form is included for every listen port, not only 443. A browser on `https://unlock.example.com` (port 443) sends `Host: unlock.example.com` and `Origin: https://unlock.example.com`, with the default port omitted. Those match when that name is an `allow_host` or a DNS SAN, even if this process listens on 8444. They do not match `Host: unlock.example.com:443` or `Origin: https://unlock.example.com:443`. Browsers do not send the `:443` form. A non-browser client that does is covered by `allow_origin = https://unlock.example.com:443`, which does not also allow that name as `Host`.
+`allowed_origins` includes `https://name` and `https://name:<listen-port>` for every name in `bind`, `allow_host`, `tls_san_dns`, and `tls_san_ip`. The port-less form is included for every listen port, not only 443. A browser on `https://unlock.example.com` (port 443) sends `Host: unlock.example.com` and `Origin: https://unlock.example.com`, with the default port omitted. Those match when that name is an `allow_host` or a DNS SAN, even if this process listens on 8443. They do not match `Host: unlock.example.com:443` or `Origin: https://unlock.example.com:443`. Browsers do not send the `:443` form. A non-browser client that does is covered by `allow_origin = https://unlock.example.com:443`, which does not also allow that name as `Host`.
 
 In both modes below the peer address is the proxy (`192.0.2.1`), not the laptop. `192.0.2.1` is inside `192.0.2.0/24`, so an `allow_cidr` of that prefix already accepts the proxy, and it can no longer tell clients apart. A source, Host, or Origin rejection is a logged POST with status 403 and `n_fail` left at 0. A wrong passphrase is a 403 that increments `n_fail` and logs `result=failure`. A browser blocked by CSP logs no POST at all. If `allow_cidr` is later narrowed to individual hosts, add the proxy or every browser unlock is the first kind of 403.
 
@@ -159,16 +159,16 @@ frontend tls_in
 
 backend unlock_pass
     mode tcp
-    server bastion 192.0.2.10:8444
+    server bastion 192.0.2.10:8443
 ```
 
-`web-unlock` stays bound to `192.0.2.10:8444`. No `allow_origin` is required for a normal browser.
+`web-unlock` stays bound to `192.0.2.10:8443`. No `allow_origin` is required for a normal browser.
 
 ### HTTP mode, TLS terminated on HAProxy
 
 The browser sees the wildcard certificate, not this leaf, so the fingerprint check moves to the proxy. The passphrase is plaintext inside HAProxy. The backend must still be HTTPS: this program refuses plain HTTP, including on loopback. The leaf is `CA:FALSE`, so pointing `ca-file` at `cert.pem` may not satisfy OpenSSL as a trust anchor. Do not "fix" that with `verify none` on a shared network; that gives the passphrase to anyone on the path. Prefer TCP passthrough. If you do terminate on the proxy, check the backend fingerprint from the proxy host (`contrib/check-unlock-fp.sh`) before you trust the hop.
 
-HAProxy forwards the browser's `Host` and `Origin`. For a public name that should not be burned into the backend certificate, set `allow_host = unlock.example.com`. That allows the port-less Host and the port-less Origin. Set `allow_origin` only when the Origin must be accepted without also accepting that name as Host (for example the proxy rewrites `Host` to `192.0.2.10:8444`, or a client sends `Origin: https://unlock.example.com:443`).
+HAProxy forwards the browser's `Host` and `Origin`. For a public name that should not be burned into the backend certificate, set `allow_host = unlock.example.com`. That allows the port-less Host and the port-less Origin. Set `allow_origin` only when the Origin must be accepted without also accepting that name as Host (for example the proxy rewrites `Host` to `192.0.2.10:8443`, or a client sends `Origin: https://unlock.example.com:443`).
 
 ```
 frontend https_in
@@ -181,8 +181,8 @@ frontend https_in
 
 backend unlock_https
     mode http
-    http-request set-header Host 192.0.2.10:8444
-    server bastion 192.0.2.10:8444 ssl sni str(192.0.2.10) verify required ca-file /etc/haproxy/certs/web-unlock.pem
+    http-request set-header Host 192.0.2.10:8443
+    server bastion 192.0.2.10:8443 ssl sni str(192.0.2.10) verify required ca-file /etc/haproxy/certs/web-unlock.pem
 ```
 
 With that `set-header`, the backend Host is already allowed (it is the bind address) and the browser Origin is not, unless you add:
