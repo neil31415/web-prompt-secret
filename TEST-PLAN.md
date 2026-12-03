@@ -1,8 +1,8 @@
 # Test plan
 
-Maps Tess's review of upstream `d0772bf764c5b3e554aff3c5497ffcbe39e4127e` to what this fork checks automatically and what still has to be done on a scratch VM. Automated tests are `python3 -m unittest discover -s tests -v`. They use a stand-in command, temporary certificates, and loopback only. They do not call `cryptsetup`, and they do not touch a live host.
+Maps a review of upstream `d0772bf764c5b3e554aff3c5497ffcbe39e4127e` to what this fork checks automatically and what still has to be done on a disposable test VM. Automated tests are `python3 -m unittest discover -s tests -v`. They use a stand-in command, temporary certificates, and loopback only. They do not call `cryptsetup`, and they do not touch a live host.
 
-Scratch-VM steps T0–T19 are copied from the review. They are **not run** by this change. They need Neil's approval and a scratch VM that is not .37. A failure of T7, T12, T13, or T16 is still stop-ship.
+Manual steps T0–T19 are copied from the review. They are **not run** by this change. They need maintainer approval and a disposable test VM. A failure of T7, T12, T13, or T16 is still stop-ship.
 
 ## Findings
 
@@ -52,7 +52,7 @@ Setup parameters and pass/fail text are the review's section 9. Summary of what 
 
 | Step | Automated coverage | Still manual |
 | --- | --- | --- |
-| T0 | none | Isolation from .37, snapshot, versions |
+| T0 | none | disposable test VM, snapshot, versions |
 | T1 | none | LUKS2 container, canary, `chattr +i` |
 | T2 | unit-file contents | `systemd-analyze verify`, real install |
 | T3 | bind policy in process | `ss`, nft, file owners on the VM |
@@ -66,9 +66,9 @@ Setup parameters and pass/fail text are the review's section 9. Summary of what 
 | T11 | ordering files exist | `systemd-analyze critical-chain` on the scratch VM |
 | T12 | dropped client still exits 0 | `ss` / `systemctl` after a real unlock, `ExecCondition` skip |
 | T13 | device appearance exits the listener; helper protocol | `unlock-ssh` on a locked VM, shell history |
-| T14 | certificate is not regenerated when the pair exists | reboot and `qm reset` |
-| T15 | journal line, state file, textfile metric | Nova probe and fingerprint-mismatch alert |
-| T16 | none | vzdump of ciphertext only. Stop-ship if the canary or passphrase appears |
+| T14 | certificate is not regenerated when the pair exists | reboot the VM |
+| T15 | journal line, state file, textfile metric | probe and fingerprint-mismatch alert |
+| T16 | none | take a VM snapshot/backup of ciphertext only. Stop-ship if the canary or passphrase appears |
 | T17 | none | RAM, 50 failures, no OOM |
 | T18 | missing/garbage cert refuses to start; bind retry does not switch address; already-unlocked returns before listen | network-online race, missing container, mount failure closes the mapper, distinct `state=error` lines on the VM |
 | N1 | unit files: helper `RuntimeDirectory=web-unlock-helper`, listener `RuntimeDirectoryPreserve=yes` (`test_shipped_units_and_scripts`) | **Not provable without systemd.** Restart the listener (kill, and a TTL of 60s) while the helper stays up. `helper.sock` must still exist and a web unlock must succeed. State and fingerprint files must still be present after the listener stops |
