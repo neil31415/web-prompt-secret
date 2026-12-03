@@ -38,14 +38,20 @@ fingerprint_file = /run/web-unlock/cert.fingerprint
 textfile = /run/web-unlock/web_unlock.prom
 helper_socket = /run/web-unlock-helper/helper.sock
 helper_user = web-unlock
-label = Disk passphrase
+# Page title and heading. The sentence above the field is prompt, not label.
+label = System Unlock
+prompt = Your system is encrypted and will finish starting after entering the decryption passphrase
 success = Unlocked. This prompt will close.
+# Extra browser Origins only (https://host or https://host:port, no path).
+# Leave this empty. It does not allow that name as Host and does not
+# change allow_cidr. See README "Running behind HAProxy".
+allow_origin =
 # Empty allow_cidr is a hard error. Set allow_any_source = true only
 # to accept every source address on purpose.
 allow_any_source = false
 allow_unspecified_bind = false
 strip_newline = false
 # The 4th argument is the unit started with systemctl start --no-block
-# after a successful mount. Omit it to use the script default
-# (warpgate.service). unlock-ssh passes the same optional argument.
-unlock_command = /usr/local/sbin/luks-open-and-mount /srv/CHANGE_ME.luks CHANGE_ME /var/lib/CHANGE_ME warpgate.service
+# after a successful mount. Omit it to use the script default.
+# unlock-ssh passes the same optional argument.
+unlock_command = /usr/local/sbin/luks-open-and-mount /srv/CHANGE_ME.luks CHANGE_ME /var/lib/CHANGE_ME CHANGE_ME.service
