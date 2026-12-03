@@ -143,7 +143,7 @@ The page is then reachable by whatever the proxy will accept. Keep a LAN-only AC
 
 ### TCP / SNI passthrough
 
-HAProxy forwards bytes. TLS ends here, so the fingerprint pin still works and the proxy never sees the passphrase. The certificate must contain the public DNS name (`tls_san_dns = warpgate, unlock.example.com`). That name is then also a Host and an Origin. Delete both the cert and the key and mint again after changing SANs; one file alone is refused. `allow_host` is optional when the name is already a SAN.
+HAProxy forwards bytes. TLS ends here, so the fingerprint pin still works and the proxy never sees the passphrase. The certificate must contain the public DNS name (`tls_san_dns = bastion, unlock.example.com`). That name is then also a Host and an Origin. Delete both the cert and the key and mint again after changing SANs; one file alone is refused. `allow_host` is optional when the name is already a SAN.
 
 ```
 frontend tls_in
