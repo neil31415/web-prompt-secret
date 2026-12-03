@@ -76,6 +76,10 @@ Both `watch_device` and `watch_mount` are required. The process treats the volum
 
 `allow_cidr` is required. An empty list denies every source. `allow_any_source = true` is the explicit opt-in to every address, and it should not be used on a non-loopback bind. The config file must be a regular file owned by root or the user running the process, not a symlink, not group-writable, and not world-accessible (0640 root:web-unlock).
 
+`label` is the page title and the heading. `prompt` is the sentence above the passphrase field. The default prompt is `Your system is encrypted and will finish starting after entering the decryption passphrase`. `success` is the text shown after HTTP 200. None of these is the passphrase.
+
+`allow_origin` is an optional comma-separated list of extra `https://` origins (host, and a port only when the browser will send one). It is checked only against the `Origin` header. It does not allow that name as `Host`, and it does not change `allow_cidr`. Leave it empty unless the browser's origin is not already produced from `bind`, `allow_host`, or the TLS SANs. See [Running behind HAProxy](#running-behind-haproxy).
+
 `strip_newline` defaults to false. Bytes are passed through unchanged. The bundled open script uses `cryptsetup open --key-file=-`, which does not strip a newline. Format the container the same way, and do not put a newline in the passphrase unless it was part of the passphrase at `luksFormat` time. The HTML field does not add one. `unlock-ssh` uses `stty -echo` and `read -r` (POSIX; Debian `/bin/sh` is dash) and `printf '%s'`, so the Enter key is not part of the passphrase.
 
 The process refuses to start if an environment variable whose name contains `PASSPHRASE`, `LUKS_KEY`, or `LUKS_PASS` is set. The unlock command is given a fresh environment (`PATH`, `LANG`, `LC_ALL` only). Its stdout and stderr are discarded so a command that echoes its input cannot write the passphrase into the journal.
@@ -126,6 +130,68 @@ printf '%s' "$p" | curl --silent --show-error --cacert cert.pem \
   https://ADMIN_IP:8443/unlock
 unset p
 ```
+
+## Running behind HAProxy
+
+The checks that matter are the TCP peer address (`allow_cidr`), the `Host` header, and, when the browser sends it, `Origin`. Nothing in this program reads `X-Forwarded-For`, `X-Real-IP`, or the PROXY protocol. A `send-proxy` line would be parsed as HTTP and rejected. There is no trusted-proxy mode: a forwarding header is chosen by the client, so honoring it would let anyone who can open the port pick the address that is allowed.
+
+`allowed_origins` includes `https://name` and `https://name:<listen-port>` for every name in `bind`, `allow_host`, `tls_san_dns`, and `tls_san_ip`. The port-less form is included for every listen port, not only 443. A browser on `https://unlock.verling.world` (port 443) sends `Host: unlock.verling.world` and `Origin: https://unlock.verling.world`, with the default port omitted. Those match when that name is an `allow_host` or a DNS SAN, even if this process listens on 8444. They do not match `Host: unlock.verling.world:443` or `Origin: https://unlock.verling.world:443`. Browsers do not send the `:443` form. A non-browser client that does is covered by `allow_origin = https://unlock.verling.world:443`, which does not also allow that name as `Host`.
+
+In both modes below the peer address is the proxy (`192.168.86.130`), not the laptop. `192.168.86.130` is inside `192.168.86.0/24`, so an `allow_cidr` of that prefix already accepts the proxy, and it can no longer tell clients apart. A source, Host, or Origin rejection is a logged POST with status 403 and `n_fail` left at 0. A wrong passphrase is a 403 that increments `n_fail` and logs `result=failure`. A browser blocked by CSP logs no POST at all. If `allow_cidr` is later narrowed to individual hosts, add the proxy or every browser unlock is the first kind of 403.
+
+The page is then reachable by whatever the proxy will accept. Keep a LAN-only ACL on the proxy. Do not publish this name on the public internet. The passphrase is a disk key.
+
+### TCP / SNI passthrough
+
+HAProxy forwards bytes. TLS ends here, so the fingerprint pin still works and the proxy never sees the passphrase. The certificate must contain the public DNS name (`tls_san_dns = warpgate, unlock.verling.world`). That name is then also a Host and an Origin. Delete both the cert and the key and mint again after changing SANs; one file alone is refused. `allow_host` is optional when the name is already a SAN.
+
+```
+frontend tls_in
+    bind 192.168.86.130:443
+    mode tcp
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req_ssl_hello_type 1 }
+    acl unlock_sni req_ssl_sni -i unlock.verling.world
+    acl admin_src src 192.168.86.0/24 10.10.0.0/24
+    tcp-request content reject if unlock_sni !admin_src
+    use_backend unlock_pass if unlock_sni
+    default_backend other_sites
+
+backend unlock_pass
+    mode tcp
+    server bastion 192.168.86.37:8444
+```
+
+`web-unlock` stays bound to `192.168.86.37:8444`. No `allow_origin` is required for a normal browser.
+
+### HTTP mode, TLS terminated on HAProxy
+
+The browser sees the wildcard certificate, not this leaf, so the fingerprint check moves to the proxy. The passphrase is plaintext inside HAProxy. The backend must still be HTTPS: this program refuses plain HTTP, including on loopback. The leaf is `CA:FALSE`, so pointing `ca-file` at `cert.pem` may not satisfy OpenSSL as a trust anchor. Do not "fix" that with `verify none` on a shared network; that gives the passphrase to anyone on the path. Prefer TCP passthrough. If you do terminate on the proxy, check the backend fingerprint from the proxy host (`contrib/check-unlock-fp.sh`) before you trust the hop.
+
+HAProxy forwards the browser's `Host` and `Origin`. For a public name that should not be burned into the backend certificate, set `allow_host = unlock.verling.world`. That allows the port-less Host and the port-less Origin. Set `allow_origin` only when the Origin must be accepted without also accepting that name as Host (for example the proxy rewrites `Host` to `192.168.86.37:8444`, or a client sends `Origin: https://unlock.verling.world:443`).
+
+```
+frontend https_in
+    bind 192.168.86.130:443 ssl crt /etc/haproxy/certs/wildcard.pem
+    mode http
+    acl unlock_host hdr(host) -i unlock.verling.world
+    acl admin_src src 192.168.86.0/24 10.10.0.0/24
+    http-request deny if unlock_host !admin_src
+    use_backend unlock_https if unlock_host
+
+backend unlock_https
+    mode http
+    http-request set-header Host 192.168.86.37:8444
+    server bastion 192.168.86.37:8444 ssl sni str(192.168.86.37) verify required ca-file /etc/haproxy/certs/web-unlock.pem
+```
+
+With that `set-header`, the backend Host is already allowed (it is the bind address) and the browser Origin is not, unless you add:
+
+```
+allow_origin = https://unlock.verling.world
+```
+
+Omit the `set-header` and use `allow_host = unlock.verling.world` instead if the proxy should pass the public Host through. Do not list the proxy's clients in `allow_origin`. Origins are sites, not source addresses.
 
 ## systemd
 
@@ -180,6 +246,12 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests use temporary certificates and stand-in commands. They do not call `cryptsetup` and they do not open a socket except on `127.0.0.1`. `TEST-PLAN.md` maps each review finding and each scratch-VM step to the automated test or to the manual check that has not been run.
+
+`tests/browser_unlock.py` is opt-in. It is not named `test_*.py`, so `unittest` does not collect it, and it is not a runtime dependency. It needs Playwright and a local Chrome or Chromium. It starts a loopback instance with a self-signed certificate and a stand-in unlock command, then drives a headless browser through a wrong passphrase and the correct one.
+
+```sh
+python3 tests/browser_unlock.py
+```
 
 `tox.ini` is the upstream pycodestyle config (`E501` ignored). No package is installed from the network at runtime.
 

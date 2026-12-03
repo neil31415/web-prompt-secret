@@ -1052,6 +1052,17 @@ def perform_unlock(settings, secret, present_fn):
 
 # --- settings ---------------------------------------------------------------
 
+# ``label`` is the title and heading. ``prompt`` is the sentence above
+# the passphrase field. They used to be the same string.
+DEFAULT_PROMPT = (
+    'Your system is encrypted and will finish starting after entering the decryption passphrase'
+)
+STATUS_WORKING = 'Working.'
+STATUS_FAILED = 'Unlock failed.'
+STATUS_RETRY = 'Too many attempts. Wait and retry.'
+STATUS_NOT_SENT = 'Could not send the request.'
+
+
 @dataclasses.dataclass
 class Settings:
     bind: str = '127.0.0.1'
@@ -1090,7 +1101,9 @@ class Settings:
     helper: bool = False
     mint_cert: bool = False
     label: str = 'Passphrase'
+    prompt: str = DEFAULT_PROMPT
     success_message: str = 'Unlocked. This prompt will close.'
+    allow_origins: tuple = ()
     allow_any_source: bool = False
     allow_unspecified_bind: bool = False
     strip_newline: bool = False
@@ -1148,6 +1161,69 @@ def split_csv(value):
     if value is None:
         return []
     return [item.strip() for item in str(value).split(',') if item.strip()]
+
+
+def _origin_port(tail):
+    if not tail.startswith(':') or not tail[1:].isdigit():
+        raise ConfigError('config', 'allow_origin port is invalid')
+    port = int(tail[1:], 10)
+    if port < 1 or port > 65535:
+        raise ConfigError('config', 'allow_origin port is invalid')
+    return port
+
+
+def _origin_hostname(host):
+    if not host or len(host) > 253 or ':' in host:
+        raise ConfigError('config', 'allow_origin host is invalid')
+    labels = host.split('.')
+    if any(not label or len(label) > 63 for label in labels):
+        raise ConfigError('config', 'allow_origin host is invalid')
+    for label in labels:
+        if label.startswith('-') or label.endswith('-'):
+            raise ConfigError('config', 'allow_origin host is invalid')
+        if not all(ch.isalnum() or ch == '-' for ch in label):
+            raise ConfigError('config', 'allow_origin host is invalid')
+
+
+def normalize_origin(value):
+    """Canonical ``https`` origin: scheme, host, optional port. Nothing else.
+
+    Stored lowercase. Not a Host name and not a source address. An IPv6
+    host must be in brackets and is rewritten in compressed form.
+    """
+    if not isinstance(value, str):
+        raise ConfigError('config', 'allow_origin must be a string')
+    text = value.strip().lower()
+    if not text or len(text) > 300:
+        raise ConfigError('config', 'allow_origin is invalid')
+    if any(ord(ch) < 33 or ord(ch) == 127 for ch in text):
+        raise ConfigError('config', 'allow_origin contains a control character')
+    prefix = 'https://'
+    if not text.startswith(prefix):
+        raise ConfigError('config', 'allow_origin must be an https origin')
+    rest = text[len(prefix):]
+    if not rest or any(ch in rest for ch in '/?#@\\'):
+        raise ConfigError('config', 'allow_origin must be scheme, host, and optional port only')
+    if rest.startswith('['):
+        end = rest.find(']')
+        if end < 2:
+            raise ConfigError('config', 'allow_origin host is invalid')
+        try:
+            host = str(ipaddress.ip_address(rest[1:end]))
+        except ValueError as exc:
+            raise ConfigError('config', 'allow_origin host is invalid') from exc
+        tail = rest[end + 1:]
+        if tail == '':
+            return 'https://[%s]' % host
+        return 'https://[%s]:%d' % (host, _origin_port(tail))
+    if rest.count(':') > 1:
+        raise ConfigError('config', 'allow_origin IPv6 address must be in brackets')
+    if ':' in rest:
+        host, _port_text = rest.rsplit(':', 1)
+        _origin_hostname(host)
+        return 'https://%s:%d' % (host, _origin_port(':' + _port_text))
+    _origin_hostname(rest)
+    return 'https://' + rest
 
 
 def sanitize_mapper(name):
@@ -1324,6 +1400,8 @@ def build_parser():
     parser.add_argument('--tls-san-dns', action='append')
     parser.add_argument('--tls-san-ip', action='append')
     parser.add_argument('--allow-host', action='append')
+    parser.add_argument('--allow-origin', action='append',
+                        help='extra https origin for the browser Origin header; not a Host and not a source')
     parser.add_argument('--allow-cidr', action='append')
     parser.add_argument('--watch-device')
     parser.add_argument('--watch-mount')
@@ -1350,6 +1428,7 @@ def build_parser():
     parser.add_argument('--helper-uid', type=int)
     parser.add_argument('--allow-any-source', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--label')
+    parser.add_argument('--prompt')
     parser.add_argument('--success')
     parser.add_argument('--allow-unspecified-bind', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--strip-newline', action=argparse.BooleanOptionalAction, default=None)
@@ -1376,6 +1455,11 @@ def load_settings(argv):
     dns = tuple(args.tls_san_dns) if args.tls_san_dns is not None else tuple(split_csv(cfg.get('tls_san_dns', '')))
     ips = tuple(args.tls_san_ip) if args.tls_san_ip is not None else tuple(split_csv(cfg.get('tls_san_ip', '')))
     hosts = tuple(args.allow_host) if args.allow_host is not None else tuple(split_csv(cfg.get('allow_host', '')))
+    if args.allow_origin is not None:
+        origin_source = args.allow_origin
+    else:
+        origin_source = split_csv(cfg.get('allow_origin', ''))
+    origins = tuple(normalize_origin(item) for item in origin_source)
     bind = clean_text('bind', str(_pick(args.bind, cfg, 'bind', '127.0.0.1')), 128)
     watch_device = str(_pick(args.watch_device, cfg, 'watch_device', '') or '')
     watch_mount = str(_pick(args.watch_mount, cfg, 'watch_mount', '') or '')
@@ -1421,7 +1505,9 @@ def load_settings(argv):
         helper=bool(args.helper),
         mint_cert=bool(args.mint_cert),
         label=clean_text('label', str(_pick(args.label, cfg, 'label', 'Passphrase')), 80),
+        prompt=clean_text('prompt', str(_pick(args.prompt, cfg, 'prompt', DEFAULT_PROMPT)), 400),
         success_message=clean_text('success', str(_pick(args.success, cfg, 'success', 'Unlocked. This prompt will close.')), 200),
+        allow_origins=origins,
         allow_any_source=(
             args.allow_any_source
             if args.allow_any_source is not None
@@ -1482,6 +1568,15 @@ def _is_ip(value):
 
 
 def allowed_origins(settings):
+    """Browser ``Origin`` values this process will accept.
+
+    ``host_forms`` stores every name both with and without the listen
+    port, so ``https://name`` is included for every listen port, not
+    only 443. A browser on the default HTTPS port sends that port-less
+    origin. It does not send ``:443``, and ``:443`` is not added unless
+    443 is the listen port. ``allow_origins`` are extra origins only:
+    they are not Host names and they are not source addresses.
+    """
     origins = set()
     for form in allowed_host_set(settings):
         origins.add('https://' + form)
@@ -1492,6 +1587,7 @@ def allowed_origins(settings):
                 if form.endswith(':%d' % settings.port) or form.endswith(']:%d' % settings.port):
                     continue
                 origins.add('https://' + host_only)
+    origins.update(settings.allow_origins)
     return origins
 
 
@@ -1691,37 +1787,110 @@ def tokens_equal(left, right):
     return hmac.compare_digest(left.encode('utf-8'), right.encode('utf-8'))
 
 
+def js_string(value):
+    """JSON string literal, with ``<`` escaped so it cannot close the script."""
+    return json.dumps(value, ensure_ascii=True).replace('<', '\\u003c')
+
+
 def render_page(settings, token, nonce):
-    label = html.escape(settings.label, quote=True)
     title = html.escape(settings.label, quote=True)
-    success = json.dumps(settings.success_message).replace('<', '\\u003c')
+    prompt = html.escape(settings.prompt, quote=True)
+    success = js_string(settings.success_message)
+    working = js_string(STATUS_WORKING)
+    failed = js_string(STATUS_FAILED)
+    retry = js_string(STATUS_RETRY)
+    not_sent = js_string(STATUS_NOT_SENT)
     safe_token = html.escape(token, quote=True)
     safe_nonce = html.escape(nonce, quote=True)
     page = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
 <title>%s</title>
 <style>
-body { font-family: sans-serif; margin: 2rem auto; max-width: 36rem; }
-label { display: block; margin-bottom: 0.5rem; }
-input[type=password] { width: 100%%; padding: 0.4rem; }
-button { margin-top: 0.8rem; }
-code { font-size: 0.85rem; }
-#status { min-height: 1.2rem; margin-top: 0.8rem; }
+body {
+  font-family: sans-serif;
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #f4f6f8;
+  color: #1f2933;
+}
+main {
+  width: 100%%;
+  max-width: 28rem;
+  margin: 1.5rem 1.5rem 0.5rem;
+  padding: 1.75rem 1.5rem 1.5rem;
+  background: #ffffff;
+  border: 1px solid #e1e5ea;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+h1 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  line-height: 1.3;
+  margin: 0 0 0.85rem;
+}
+label {
+  display: block;
+  margin: 0 0 0.85rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+input[type=password] {
+  display: block;
+  width: 100%%;
+  box-sizing: border-box;
+  padding: 0.55rem 0.65rem;
+  font-size: 1rem;
+}
+button {
+  margin-top: 1rem;
+  padding: 0.45rem 1.15rem;
+  font-size: 1rem;
+}
+#status {
+  min-height: 1.4rem;
+  margin: 0.9rem 0 0;
+}
+.hint {
+  width: 100%%;
+  max-width: 28rem;
+  margin: 0.75rem 1.5rem 1.5rem;
+  color: #52606d;
+  font-size: 0.85rem;
+  box-sizing: border-box;
+}
+pre {
+  overflow: auto;
+  margin: 0.4rem 0 0;
+  padding: 0.7rem;
+  background: #ffffff;
+  border: 1px solid #e1e5ea;
+  border-radius: 8px;
+}
+code { font-size: 0.8rem; }
 </style>
 </head>
 <body>
+<main>
 <h1>%s</h1>
 <form id="unlock-form" method="post" action="/unlock" autocomplete="off">
 <label for="passphrase">%s</label>
 <input id="passphrase" name="passphrase" type="password" maxlength="4096" spellcheck="false" autocomplete="off" required>
 <input id="csrf" name="csrf" type="hidden" value="%s">
 <button type="submit">Unlock</button>
+<p id="status" role="status" aria-live="polite"></p>
 </form>
-<p id="status"></p>
+</main>
+<section class="hint">
 <p>From a shell, without putting the passphrase on the command line:</p>
 <pre><code>read -rs p
 printf '%%s' "$p" | curl --silent --show-error --cacert cert.pem \\
@@ -1729,19 +1898,29 @@ printf '%%s' "$p" | curl --silent --show-error --cacert cert.pem \\
   --data-urlencode csrf=%s \\
   https://HOST:PORT/unlock
 unset p</code></pre>
+</section>
 <script nonce="%s">
 (function () {
   var form = document.getElementById('unlock-form');
   var input = document.getElementById('passphrase');
   var status = document.getElementById('status');
+  var button = form.querySelector('button');
   var successText = %s;
+  var workingText = %s;
+  var failedText = %s;
+  var retryText = %s;
+  var notSentText = %s;
   form.addEventListener('submit', function (ev) {
     ev.preventDefault();
+    if (button.disabled) {
+      return;
+    }
     var params = new URLSearchParams();
     params.set('passphrase', input.value);
     params.set('csrf', document.getElementById('csrf').value);
     input.value = '';
-    status.textContent = 'working';
+    button.disabled = true;
+    status.textContent = workingText;
     fetch('/unlock', {
       method: 'POST',
       headers: {'Content-Type': 'application/x-www-form-urlencoded'},
@@ -1754,20 +1933,22 @@ unset p</code></pre>
         status.textContent = successText;
         return;
       }
+      button.disabled = false;
       if (resp.status === 429) {
-        status.textContent = 'retry later';
+        status.textContent = retryText;
         return;
       }
-      status.textContent = 'unlock failed';
+      status.textContent = failedText;
     }).catch(function () {
-      status.textContent = 'unlock failed';
+      button.disabled = false;
+      status.textContent = notSentText;
     });
   });
 }());
 </script>
 </body>
 </html>
-""" % (title, title, label, safe_token, safe_token, safe_nonce, success)
+""" % (title, title, prompt, safe_token, safe_token, safe_nonce, success, working, failed, retry, not_sent)
     return page.encode('utf-8')
 
 
@@ -1973,9 +2154,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Connection', 'close')
         if nonce:
+            # connect-src 'self' is required. With default-src 'none' and no
+            # connect-src, the browser blocks the page's fetch('/unlock'),
+            # shows a failure, and this process never sees a POST.
             policy = (
                 "default-src 'none'; style-src 'unsafe-inline'; "
-                "script-src 'nonce-%s'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+                "script-src 'nonce-%s'; connect-src 'self'; "
+                "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
                 % nonce
             )
         else:

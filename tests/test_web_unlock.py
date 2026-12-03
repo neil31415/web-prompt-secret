@@ -443,6 +443,175 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('read -rs', ssh)
         self.assertIn("printf '%s'", ssh)
 
+    def test_prompt_is_separate_from_the_title(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, 'web-unlock.conf')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '[web-unlock]\n'
+                'bind = 127.0.0.1\n'
+                'allow_cidr = 192.0.2.0/24\n'
+                'watch_device = /dev/mapper/example\n'
+                'watch_mount = /var/lib/example\n'
+                'unlock_command = /bin/true\n'
+                'label = Warpgate data passphrase (.37)\n'
+                'prompt = Type the disk passphrase\n'
+            )
+        os.chmod(path, 0o640)
+        settings = web_unlock.load_settings(['--config', path])
+        self.assertEqual(settings.label, 'Warpgate data passphrase (.37)')
+        self.assertEqual(settings.prompt, 'Type the disk passphrase')
+        page = web_unlock.render_page(settings, 'tok', 'nonce').decode('utf-8')
+        self.assertIn('<title>Warpgate data passphrase (.37)</title>', page)
+        self.assertIn('<h1>Warpgate data passphrase (.37)</h1>', page)
+        self.assertIn('<label for="passphrase">Type the disk passphrase</label>', page)
+        self.assertNotIn(web_unlock.DEFAULT_PROMPT, page)
+        overridden = web_unlock.load_settings([
+            '--config', path, '--prompt', 'Operator prompt',
+        ])
+        self.assertEqual(overridden.prompt, 'Operator prompt')
+        self.assertEqual(overridden.label, 'Warpgate data passphrase (.37)')
+
+    def test_default_prompt_and_rejected_prompt(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, 'web-unlock.conf')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '[web-unlock]\n'
+                'bind = 127.0.0.1\n'
+                'allow_cidr = 192.0.2.0/24\n'
+                'watch_device = /dev/mapper/example\n'
+                'watch_mount = /var/lib/example\n'
+                'unlock_command = /bin/true\n'
+                'allow_origin =\n'
+            )
+        os.chmod(path, 0o640)
+        settings = web_unlock.load_settings(['--config', path])
+        self.assertEqual(settings.prompt, web_unlock.DEFAULT_PROMPT)
+        self.assertEqual(settings.label, 'Passphrase')
+        self.assertEqual(settings.allow_origins, ())
+        self.assertEqual(
+            web_unlock.DEFAULT_PROMPT,
+            'Your system is encrypted and will finish starting after entering the decryption passphrase',
+        )
+        with self.assertRaises(web_unlock.ConfigError):
+            web_unlock.load_settings(['--config', path, '--prompt', 'bad\nvalue'])
+        with self.assertRaises(web_unlock.ConfigError):
+            web_unlock.load_settings(['--config', path, '--prompt', 'x' * 401])
+
+    def test_prompt_and_label_are_escaped(self):
+        settings = web_unlock.Settings(
+            label='Title & "x"',
+            prompt='<script>alert(1)</script>',
+        )
+        page = web_unlock.render_page(settings, 'tok', 'n').decode('utf-8')
+        self.assertIn('<title>Title &amp; &quot;x&quot;</title>', page)
+        self.assertIn('<h1>Title &amp; &quot;x&quot;</h1>', page)
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', page)
+        self.assertNotIn('<script>alert', page)
+        self.assertEqual(page.count('<script'), 1)
+
+    def test_allow_origin_is_origin_only(self):
+        self.assertEqual(
+            web_unlock.normalize_origin(' HTTPS://Unlock.Example '),
+            'https://unlock.example',
+        )
+        self.assertEqual(
+            web_unlock.normalize_origin('https://unlock.example:443'),
+            'https://unlock.example:443',
+        )
+        self.assertEqual(
+            web_unlock.normalize_origin('https://[2001:DB8::10]:8444'),
+            'https://[2001:db8::10]:8444',
+        )
+        self.assertEqual(
+            web_unlock.normalize_origin('https://192.0.2.10:8444'),
+            'https://192.0.2.10:8444',
+        )
+        for bad in (
+            'http://unlock.example',
+            'https://unlock.example/unlock',
+            'https://user@unlock.example',
+            'https://unlock.example?x=1',
+            'https://*',
+            'https://unlock.example:0',
+            'https://unlock.example:8444/unlock',
+            'https://2001:db8::1',
+            '',
+            'https://',
+            'https://.example',
+            'https://unlock.example#frag',
+        ):
+            with self.assertRaises(web_unlock.ConfigError, msg=bad):
+                web_unlock.normalize_origin(bad)
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, 'web-unlock.conf')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(
+                '[web-unlock]\n'
+                'bind = 192.0.2.10\n'
+                'port = 8444\n'
+                'allow_cidr = 192.0.2.0/24\n'
+                'allow_host = warpgate\n'
+                'allow_origin = https://Unlock.Verling.World, https://unlock.verling.world:443\n'
+                'watch_device = /dev/mapper/example\n'
+                'watch_mount = /var/lib/example\n'
+                'unlock_command = /bin/true\n'
+            )
+        os.chmod(path, 0o640)
+        settings = web_unlock.load_settings(['--config', path])
+        self.assertEqual(
+            settings.allow_origins,
+            ('https://unlock.verling.world', 'https://unlock.verling.world:443'),
+        )
+        hosts = web_unlock.allowed_host_set(settings)
+        origins = web_unlock.allowed_origins(settings)
+        self.assertIn('warpgate', hosts)
+        self.assertIn('warpgate:8444', hosts)
+        self.assertNotIn('unlock.verling.world', hosts)
+        self.assertNotIn('unlock.verling.world:443', hosts)
+        self.assertIn('https://warpgate', origins)
+        self.assertIn('https://warpgate:8444', origins)
+        self.assertIn('https://unlock.verling.world', origins)
+        self.assertIn('https://unlock.verling.world:443', origins)
+        self.assertFalse(web_unlock.client_allowed('203.0.113.5', settings))
+        self.assertTrue(web_unlock.client_allowed('192.0.2.10', settings))
+        replaced = web_unlock.load_settings([
+            '--config', path, '--allow-origin', 'https://other.example',
+        ])
+        self.assertEqual(replaced.allow_origins, ('https://other.example',))
+        with self.assertRaises(web_unlock.ConfigError):
+            web_unlock.load_settings(['--config', path, '--allow-origin', 'http://evil.example'])
+
+    def test_portless_origin_exists_when_listen_port_is_not_443(self):
+        settings = web_unlock.Settings(
+            bind='192.0.2.10',
+            port=8444,
+            allow_hosts=('unlock.verling.world',),
+            tls_san_dns=('warpgate',),
+            tls_san_ip=('192.0.2.10',),
+        )
+        hosts = web_unlock.allowed_host_set(settings)
+        origins = web_unlock.allowed_origins(settings)
+        self.assertIn('unlock.verling.world', hosts)
+        self.assertIn('unlock.verling.world:8444', hosts)
+        self.assertNotIn('unlock.verling.world:443', hosts)
+        self.assertIn('https://unlock.verling.world', origins)
+        self.assertIn('https://unlock.verling.world:8444', origins)
+        self.assertNotIn('https://unlock.verling.world:443', origins)
+        self.assertIn('https://192.0.2.10', origins)
+        self.assertIn('https://192.0.2.10:8444', origins)
+        on_443 = web_unlock.Settings(
+            bind='192.0.2.10',
+            port=443,
+            allow_hosts=('unlock.verling.world',),
+        )
+        self.assertIn('unlock.verling.world:443', web_unlock.allowed_host_set(on_443))
+        self.assertIn('https://unlock.verling.world', web_unlock.allowed_origins(on_443))
+
     def test_allow_any_source_defaults_off_via_load_settings(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
@@ -1155,9 +1324,27 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(headers['referrer-policy'], 'no-referrer')
         self.assertEqual(headers['x-content-type-options'], 'nosniff')
         self.assertEqual(headers['x-frame-options'], 'DENY')
-        self.assertIn("default-src 'none'", headers['content-security-policy'])
-        self.assertIn("frame-ancestors 'none'", headers['content-security-policy'])
-        self.assertIn('nonce-', headers['content-security-policy'])
+        nonce = re.search(r'<script nonce="([^"]+)"', page).group(1)
+        policy = headers['content-security-policy']
+        self.assertEqual(
+            policy,
+            "default-src 'none'; style-src 'unsafe-inline'; "
+            "script-src 'nonce-%s'; connect-src 'self'; "
+            "form-action 'self'; frame-ancestors 'none'; base-uri 'none'" % nonce,
+        )
+        self.assertNotIn("connect-src *", policy)
+        self.assertNotIn('http://', page.replace('https://HOST:PORT/unlock', ''))
+        self.assertNotIn('src=', page)
+        self.assertIn('<h1>Disk passphrase</h1>', page)
+        self.assertIn(
+            '<label for="passphrase">%s</label>' % web_unlock.DEFAULT_PROMPT,
+            page,
+        )
+        self.assertNotIn('<title>%s</title>' % web_unlock.DEFAULT_PROMPT, page)
+        self.assertIn("fetch('/unlock'", page)
+        self.assertIn(json.dumps(web_unlock.STATUS_FAILED), page)
+        self.assertIn(json.dumps(web_unlock.STATUS_RETRY), page)
+        self.assertIn(json.dumps(web_unlock.STATUS_NOT_SENT), page)
         self.assertNotIn(SENTINEL, self.log_text())
 
     def test_get_unlock_and_query_string_never_run_the_command(self):
@@ -1479,6 +1666,94 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(counter))
         self.assertNotIn(SENTINEL, self.log_text())
         self.assertTrue(thread.is_alive())
+
+    def test_explicit_origin_does_not_allow_that_host(self):
+        directory = self.scratch()
+        counter = os.path.join(directory, 'count')
+        script = self.write_script(
+            directory,
+            'import sys\n'
+            'sys.stdin.buffer.read()\n'
+            'open(sys.argv[1], "a").write("1")\n'
+            'raise SystemExit(1)\n',
+        )
+        server, _thread, _box = self.start_server(self.settings(
+            directory,
+            command=(script, counter),
+            allow_origins=('https://unlock.verling.world',),
+        ))
+        token, _page, _headers = self.csrf_and_page(server)
+        port = server.server_address[1]
+        body = urllib.parse.urlencode({'passphrase': SENTINEL, 'csrf': token}).encode()
+        status, _headers, payload = self.request(
+            server, 'POST', '/unlock', body=body,
+            headers={
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Origin': 'https://unlock.verling.world',
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload, b'unlock failed\n')
+        self.assertEqual(open(counter, encoding='utf-8').read(), '1')
+        status, _headers, payload = self.request(
+            server, 'POST', '/unlock', body=body,
+            headers={
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Origin': 'https://evil.example',
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload, b'rejected\n')
+        self.assertEqual(open(counter, encoding='utf-8').read(), '1')
+        status, _headers, payload = self.request(
+            server, 'GET', '/',
+            headers={'Host': 'unlock.verling.world'},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload, b'rejected\n')
+        status, _headers, _payload = self.request(
+            server, 'GET', '/',
+            headers={'Host': '127.0.0.1:%d' % port},
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(SENTINEL, self.log_text())
+
+    def test_forwarded_for_does_not_grant_access(self):
+        directory = self.scratch()
+        import ipaddress
+        settings = self.settings(
+            directory,
+            allow_any_source=False,
+            allow_networks=(ipaddress.ip_network('192.0.2.0/24'),),
+        )
+        server, _thread, _box = self.start_server(settings)
+        status, _headers, body = self.request(
+            server, 'GET', '/',
+            headers={'X-Forwarded-For': '192.0.2.10'},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(body, b'rejected\n')
+        self.assertIn('method=GET', self.log_text())
+        self.assertIn('status=403', self.log_text())
+        self.assertIn('n_fail=0', self.log_text())
+
+    def test_failure_response_keeps_the_strict_csp(self):
+        directory = self.scratch()
+        script = self.write_script(
+            directory,
+            'import sys\nsys.stdin.buffer.read()\nraise SystemExit(1)\n',
+        )
+        server, _thread, _box = self.start_server(self.settings(directory, command=(script,)))
+        token, _page, page_headers = self.csrf_and_page(server)
+        status, headers, body = self.post_form(server, token, SENTINEL)
+        self.assertEqual(status, 403)
+        self.assertEqual(body, b'unlock failed\n')
+        self.assertEqual(
+            headers['content-security-policy'],
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        )
+        self.assertIn("connect-src 'self'", page_headers['content-security-policy'])
+        self.assertNotIn("connect-src", headers['content-security-policy'])
 
     def test_cidr_allow_list(self):
         directory = self.scratch()
