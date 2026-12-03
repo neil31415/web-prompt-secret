@@ -455,23 +455,23 @@ class PolicyTests(unittest.TestCase):
                 'watch_device = /dev/mapper/example\n'
                 'watch_mount = /var/lib/example\n'
                 'unlock_command = /bin/true\n'
-                'label = Warpgate data passphrase (.37)\n'
+                'label = Data volume\n'
                 'prompt = Type the disk passphrase\n'
             )
         os.chmod(path, 0o640)
         settings = web_unlock.load_settings(['--config', path])
-        self.assertEqual(settings.label, 'Warpgate data passphrase (.37)')
+        self.assertEqual(settings.label, 'Data volume')
         self.assertEqual(settings.prompt, 'Type the disk passphrase')
         page = web_unlock.render_page(settings, 'tok', 'nonce').decode('utf-8')
-        self.assertIn('<title>Warpgate data passphrase (.37)</title>', page)
-        self.assertIn('<h1>Warpgate data passphrase (.37)</h1>', page)
+        self.assertIn('<title>Data volume</title>', page)
+        self.assertIn('<h1>Data volume</h1>', page)
         self.assertIn('<label for="passphrase">Type the disk passphrase</label>', page)
         self.assertNotIn(web_unlock.DEFAULT_PROMPT, page)
         overridden = web_unlock.load_settings([
             '--config', path, '--prompt', 'Operator prompt',
         ])
         self.assertEqual(overridden.prompt, 'Operator prompt')
-        self.assertEqual(overridden.label, 'Warpgate data passphrase (.37)')
+        self.assertEqual(overridden.label, 'Data volume')
 
     def test_default_prompt_and_rejected_prompt(self):
         directory = tempfile.mkdtemp()
@@ -490,7 +490,8 @@ class PolicyTests(unittest.TestCase):
         os.chmod(path, 0o640)
         settings = web_unlock.load_settings(['--config', path])
         self.assertEqual(settings.prompt, web_unlock.DEFAULT_PROMPT)
-        self.assertEqual(settings.label, 'Passphrase')
+        self.assertEqual(settings.label, 'System Unlock')
+        self.assertEqual(web_unlock.DEFAULT_LABEL, 'System Unlock')
         self.assertEqual(settings.allow_origins, ())
         self.assertEqual(
             web_unlock.DEFAULT_PROMPT,
@@ -1238,7 +1239,6 @@ class ServerTests(unittest.TestCase):
             confirm_seconds=2,
             unlock_timeout=5,
             command=('/bin/true',),
-            label='Disk passphrase',
             success_message='Unlocked. This prompt will close.',
         )
         values.update(overrides)
@@ -1335,7 +1335,8 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("connect-src *", policy)
         self.assertNotIn('http://', page.replace('https://HOST:PORT/unlock', ''))
         self.assertNotIn('src=', page)
-        self.assertIn('<h1>Disk passphrase</h1>', page)
+        self.assertIn('<title>System Unlock</title>', page)
+        self.assertIn('<h1>System Unlock</h1>', page)
         self.assertIn(
             '<label for="passphrase">%s</label>' % web_unlock.DEFAULT_PROMPT,
             page,
