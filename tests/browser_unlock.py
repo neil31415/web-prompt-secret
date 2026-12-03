@@ -92,7 +92,6 @@ def write_config(directory, command, cert, key):
         'connection_timeout = 10',
         'confirm_seconds = 5',
         'unlock_timeout = 10',
-        'label = Warpgate data passphrase (.37)',
         'success = %s' % SUCCESS,
         'unlock_command = %s %s %s %s' % (command, stdin_path, count_path, device),
         '',
@@ -244,7 +243,7 @@ def run(screenshot_dir):
                 heading = page.text_content('h1') or ''
                 if prompt != web_unlock.DEFAULT_PROMPT:
                     raise Fail('prompt text was %r' % prompt)
-                if heading != 'Warpgate data passphrase (.37)':
+                if heading != web_unlock.DEFAULT_LABEL:
                     raise Fail('heading was %r' % heading)
                 shot(page, screenshot_dir, 'unlock_prompt.png')
 
@@ -340,11 +339,12 @@ def main(argv):
         return 1
     sys.stdout.write(
         'browser_unlock: PASS\n'
+        '  heading: %s\n'
         '  prompt: %s\n'
         '  wrong passphrase: POST /unlock 403, n_fail=1, command ran, page shows %r\n'
         '  correct passphrase: POST /unlock 200, command ran, page shows %r\n'
         '  CSP violations: 0\n'
-        % (web_unlock.DEFAULT_PROMPT, web_unlock.STATUS_FAILED, SUCCESS)
+        % (web_unlock.DEFAULT_LABEL, web_unlock.DEFAULT_PROMPT, web_unlock.STATUS_FAILED, SUCCESS)
     )
     return 0
 

@@ -76,7 +76,7 @@ Both `watch_device` and `watch_mount` are required. The process treats the volum
 
 `allow_cidr` is required. An empty list denies every source. `allow_any_source = true` is the explicit opt-in to every address, and it should not be used on a non-loopback bind. The config file must be a regular file owned by root or the user running the process, not a symlink, not group-writable, and not world-accessible (0640 root:web-unlock).
 
-`label` is the page title and the heading. `prompt` is the sentence above the passphrase field. The default prompt is `Your system is encrypted and will finish starting after entering the decryption passphrase`. `success` is the text shown after HTTP 200. None of these is the passphrase.
+`label` is the page title and the heading. It defaults to `System Unlock`. `prompt` is the sentence above the passphrase field. The default prompt is `Your system is encrypted and will finish starting after entering the decryption passphrase`. `success` is the text shown after HTTP 200. None of these is the passphrase.
 
 `allow_origin` is an optional comma-separated list of extra `https://` origins (host, and a port only when the browser will send one). It is checked only against the `Origin` header. It does not allow that name as `Host`, and it does not change `allow_cidr`. Leave it empty unless the browser's origin is not already produced from `bind`, `allow_host`, or the TLS SANs. See [Running behind HAProxy](#running-behind-haproxy).
 

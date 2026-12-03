@@ -1054,6 +1054,7 @@ def perform_unlock(settings, secret, present_fn):
 
 # ``label`` is the title and heading. ``prompt`` is the sentence above
 # the passphrase field. They used to be the same string.
+DEFAULT_LABEL = 'System Unlock'
 DEFAULT_PROMPT = (
     'Your system is encrypted and will finish starting after entering the decryption passphrase'
 )
@@ -1100,7 +1101,7 @@ class Settings:
     helper_gid: int = -1
     helper: bool = False
     mint_cert: bool = False
-    label: str = 'Passphrase'
+    label: str = DEFAULT_LABEL
     prompt: str = DEFAULT_PROMPT
     success_message: str = 'Unlocked. This prompt will close.'
     allow_origins: tuple = ()
@@ -1504,7 +1505,7 @@ def load_settings(argv):
         helper_uid=_optional_uid(args.helper_uid, cfg),
         helper=bool(args.helper),
         mint_cert=bool(args.mint_cert),
-        label=clean_text('label', str(_pick(args.label, cfg, 'label', 'Passphrase')), 80),
+        label=clean_text('label', str(_pick(args.label, cfg, 'label', DEFAULT_LABEL)), 80),
         prompt=clean_text('prompt', str(_pick(args.prompt, cfg, 'prompt', DEFAULT_PROMPT)), 400),
         success_message=clean_text('success', str(_pick(args.success, cfg, 'success', 'Unlocked. This prompt will close.')), 200),
         allow_origins=origins,
